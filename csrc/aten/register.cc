@@ -39,6 +39,18 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
+#include <ATen/ScalarOps.h>
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/convolution.h"
+#include "native_host/backends/nvidia/extra_pointwise.h"
+#include "native_host/backends/nvidia/sort.h"
+#include "native_host/backends/nvidia/layer_norm.h"
+#include "native_host/backends/nvidia/fused_ops.h"
+#include <ATen/ops/isfinite_native.h>
+#include "native_host/backends/nvidia/copy.h"
+#include "native_host/backends/nvidia/pointwise.h"
+#endif
+
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
@@ -715,6 +727,18 @@ at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
 
 at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
                                 bool allow_negative, int64_t message_dim = -1) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  static const bool fast_index = []() {
+    const char* v = std::getenv("FLAGOS_FAST_INDEX");
+    return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N'));
+  }();
+  if (fast_index && index.device().is_privateuseone()) {
+    if (auto wrapped = ::flagos::nvidia::TryWrapNegativeIndex(index, extent, allow_negative);
+        wrapped.defined()) {
+      return wrapped;
+    }
+  }
+#endif
   auto positions = index.to(at::kLong).contiguous();
   if (!positions.numel()) return positions;
   const auto [minimum, maximum] = at::aminmax(positions);
@@ -740,6 +764,11 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto r = ::flagos::nvidia::TryIndexSelect(self, dim, positions); r.defined()) {
+    return r;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_DCU)
   const auto source = self.is_complex() ? ComplexComponents(self) : self;
 #else
@@ -770,6 +799,11 @@ at::Tensor DeviceIndexSelect(const at::Tensor& self, int64_t dim,
     NormalizeDeviceIndex(index, 1, false);
     return self.clone();
   }
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto r = ::flagos::nvidia::TryIndexSelect(self, dim, index); r.defined()) {
+    return r;
+  }
+#endif
   return SelectDevicePositions(
       self, dim, NormalizeDeviceIndex(index, self.size(dim), false));
 }
@@ -1103,6 +1137,15 @@ at::Tensor FlagosNvidiaConvolutionOverrideable(
       dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16;
   const bool compatible_bias = !bias || !bias->defined() ||
       (bias->device() == input.device() && bias->scalar_type() == dtype);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (auto native_out = ::flagos::nvidia::TryConvolution(
+          input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
+          C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
+          transposed, C10_AS_INTARRAYREF_SLOW(output_padding), groups.expect_int());
+      native_out.defined()) {
+    return native_out;
+  }
+#endif
   if (!transposed && supported_dtype && compatible_bias && input.dim() >= 3 &&
       input.dim() <= 5 && input.dim() == weight.dim() && input.numel() && weight.numel() &&
       input.layout() == at::kStrided && weight.layout() == at::kStrided &&
@@ -1129,6 +1172,18 @@ FlagosWrapperConvolutionBackwardOverrideable(
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups,
     ::std::array<bool, 3> output_mask) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  {
+    ::std::tuple<at::Tensor, at::Tensor, at::Tensor> native_res;
+    if (::flagos::nvidia::TryConvolutionBackward(
+            grad_output, input, weight, C10_AS_INTARRAYREF_SLOW(stride),
+            C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
+            transposed, C10_AS_INTARRAYREF_SLOW(output_padding), groups.expect_int(),
+            output_mask, native_res)) {
+      return native_res;
+    }
+  }
+#endif
   TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::convolution_backward_overrideable");
   // convolution_backward wants the forward bias *sizes*, not the bias, and only
@@ -1370,6 +1425,455 @@ TORCH_LIBRARY_IMPL(aten, CatchAll, m) {
 }
 
 // Register basic operators for PrivateUse1 dispatch key
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+
+at::Tensor& DeviceMulInplaceScalar(at::Tensor& self, const at::Scalar& other) {
+  if (::flagos::nvidia::TryMulScalarInplace(self, other)) return self;
+  return at::native::flagos::mul_inplace_scalar_dispatcher(self, other);
+}
+
+at::Tensor& DeviceAddInplaceScalar(at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  if (::flagos::nvidia::TryAddScalarInplace(self, other, alpha)) return self;
+  return at::native::flagos::add_inplace_scalar_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceSubScalar(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  if (auto r = ::flagos::nvidia::TrySubScalar(self, other, alpha); r.defined()) return r;
+  auto wrapped = c10::scalar_to_tensor(other);
+  wrapped.unsafeGetTensorImpl()->set_wrapped_number(true);
+  return at::native::flagos::sub_tensor_dispatcher(self, wrapped, alpha);
+}
+
+at::Tensor& DeviceSubInplaceScalar(at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  if (::flagos::nvidia::TrySubScalarInplace(self, other, alpha)) return self;
+  return at::native::flagos::sub_inplace_scalar_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceDivScalar(const at::Tensor& self, const at::Scalar& other) {
+  if (auto r = ::flagos::nvidia::TryDivScalar(self, other); r.defined()) return r;
+  return at::native::flagos::div_scalar_dispatcher(self, other);
+}
+
+at::Tensor& DeviceDivInplaceScalar(at::Tensor& self, const at::Scalar& other) {
+  if (::flagos::nvidia::TryDivScalarInplace(self, other)) return self;
+  return at::native::flagos::div_inplace_scalar_dispatcher(self, other);
+}
+
+at::Tensor DeviceDivTensor(const at::Tensor& self, const at::Tensor& other) {
+  if (auto r = ::flagos::nvidia::TryDivTensor(self, other); r.defined()) return r;
+  return at::native::flagos::div_tensor_dispatcher(self, other);
+}
+
+at::Tensor DeviceNeg(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryNeg(self); r.defined()) return r;
+  return at::native::flagos::neg_dispatcher(self);
+}
+
+at::Tensor DeviceRelu(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryRelu(self); r.defined()) return r;
+  return at::native::flagos::relu_dispatcher(self);
+}
+
+at::Tensor DeviceSqrt(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TrySqrt(self); r.defined()) return r;
+  return at::native::flagos::sqrt_dispatcher(self);
+}
+
+at::Tensor DeviceIsFinite(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryIsFinite(self); r.defined()) return r;
+  return at::native::isfinite(self);
+}
+
+at::Tensor& DeviceMaskedFillInplaceScalar(at::Tensor& self, const at::Tensor& mask, const at::Scalar& value) {
+  if (::flagos::nvidia::TryMaskedFillInplace(self, mask, value)) return self;
+  return at::native::flagos::masked_fill_inplace_scalar_dispatcher(self, mask, value);
+}
+
+at::Tensor& DeviceLerpInplaceScalar(at::Tensor& self, const at::Tensor& end, const at::Scalar& weight) {
+  if (::flagos::nvidia::TryLerpInplaceScalar(self, end, weight)) return self;
+  return at::native::flagos::lerp_inplace_scalar_dispatcher(self, end, weight);
+}
+
+at::Tensor& DeviceAddcmulInplace(at::Tensor& self, const at::Tensor& t1, const at::Tensor& t2, const at::Scalar& value) {
+  if (::flagos::nvidia::TryAddcmulInplace(self, t1, t2, value)) return self;
+  return at::native::flagos::addcmul_inplace_dispatcher(self, t1, t2, value);
+}
+
+at::Tensor& DeviceAddcdivInplace(at::Tensor& self, const at::Tensor& t1, const at::Tensor& t2, const at::Scalar& value) {
+  if (::flagos::nvidia::TryAddcdivInplace(self, t1, t2, value)) return self;
+  return at::native::flagos::addcdiv_inplace_dispatcher(self, t1, t2, value);
+}
+
+::std::tuple<at::Tensor, at::Tensor, at::Tensor> DeviceNativeLayerNorm(
+    const at::Tensor& input,
+    at::IntArrayRef normalized_shape,
+    const ::std::optional<at::Tensor>& weight,
+    const ::std::optional<at::Tensor>& bias,
+    double eps) {
+  ::std::tuple<at::Tensor, at::Tensor, at::Tensor> res;
+  if (::flagos::nvidia::TryLayerNormForward(input, normalized_shape, weight, bias, eps, res)) {
+    return res;
+  }
+  return at::native::flagos::native_layer_norm_dispatcher(input, normalized_shape, weight, bias, eps);
+}
+
+::std::tuple<at::Tensor, at::Tensor, at::Tensor> DeviceNativeLayerNormBackward(
+    const at::Tensor& grad_out,
+    const at::Tensor& input,
+    at::IntArrayRef normalized_shape,
+    const at::Tensor& mean,
+    const at::Tensor& rstd,
+    const ::std::optional<at::Tensor>& weight,
+    const ::std::optional<at::Tensor>& bias,
+    ::std::array<bool, 3> output_mask) {
+  ::std::tuple<at::Tensor, at::Tensor, at::Tensor> res;
+  if (::flagos::nvidia::TryLayerNormBackward(
+          grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask, res)) {
+    return res;
+  }
+  return at::native::flagos::native_layer_norm_backward_dispatcher(
+      grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
+}
+
+at::Tensor DeviceMulScalar(const at::Tensor& self, const at::Scalar& other) {
+  if (auto r = ::flagos::nvidia::TryMulScalar(self, other); r.defined()) return r;
+  auto wrapped = c10::scalar_to_tensor(other);
+  wrapped.unsafeGetTensorImpl()->set_wrapped_number(true);
+  return at::native::flagos::mul_tensor_dispatcher(self, wrapped);
+}
+
+at::Tensor DeviceAddScalar(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  if (auto r = ::flagos::nvidia::TryAddScalar(self, other, alpha); r.defined()) return r;
+  auto wrapped = c10::scalar_to_tensor(other);
+  wrapped.unsafeGetTensorImpl()->set_wrapped_number(true);
+  return at::native::flagos::add_tensor_dispatcher(self, wrapped, alpha);
+}
+
+at::Tensor& DeviceAddInplaceTensor(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  if (::flagos::nvidia::TryAddInplace(self, other, alpha)) return self;
+  return at::native::flagos::add_inplace_tensor_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceZeros(
+    at::IntArrayRef size,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory) {
+  auto options = c10::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory);
+  if (options.device().is_privateuseone() && options.layout() == at::kStrided) {
+    auto out = at::empty(size, options);
+    if (::flagos::nvidia::TryZeroInplace(out)) return out;
+  }
+  return at::native::flagos::zeros_dispatcher(size, dtype, layout, device, pin_memory);
+}
+
+at::Tensor DeviceZerosLike(
+    const at::Tensor& self,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory,
+    ::std::optional<at::MemoryFormat> memory_format) {
+  auto options = self.options().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory);
+  if (options.device().is_privateuseone() && options.layout() == at::kStrided) {
+    auto out = at::empty_like(self, options, memory_format);
+    if (::flagos::nvidia::TryZeroInplace(out)) return out;
+  }
+  return at::native::flagos::zeros_like_dispatcher(self, dtype, layout, device, pin_memory, memory_format);
+}
+
+
+at::Tensor DevicePowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
+  if (auto r = ::flagos::nvidia::TryPowScalar(self, exponent); r.defined()) return r;
+  return at::native::flagos::pow_tensor_scalar_dispatcher(self, exponent);
+}
+at::Tensor DeviceRsqrt(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryRsqrt(self); r.defined()) return r;
+  return at::native::flagos::rsqrt_dispatcher(self);
+}
+at::Tensor DeviceExp(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryExp(self); r.defined()) return r;
+  return at::native::flagos::exp_dispatcher(self);
+}
+at::Tensor DeviceSigmoid(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TrySigmoid(self); r.defined()) return r;
+  return at::native::flagos::sigmoid_dispatcher(self);
+}
+
+at::Tensor DeviceSilu(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TrySilu(self); r.defined()) return r;
+  return at::native::flagos::silu_dispatcher(self);
+}
+
+at::Tensor DeviceBitwiseAndTensor(const at::Tensor& self, const at::Tensor& other) {
+  if (auto r = ::flagos::nvidia::TryBitwiseAnd(self, other); r.defined()) return r;
+  return at::native::flagos::bitwise_and_tensor_dispatcher(self, other);
+}
+
+at::Tensor DeviceBitwiseOrTensor(const at::Tensor& self, const at::Tensor& other) {
+  if (auto r = ::flagos::nvidia::TryBitwiseOr(self, other); r.defined()) return r;
+  return at::native::flagos::bitwise_or_tensor_dispatcher(self, other);
+}
+
+::std::tuple<at::Tensor, at::Tensor> DeviceSort(const at::Tensor& self, int64_t dim, bool descending) {
+  auto r = ::flagos::nvidia::TrySort(self, dim, descending, std::nullopt);
+  if (std::get<0>(r).defined()) return r;
+  return at::native::flagos::sort_dispatcher(self, dim, descending);
+}
+
+::std::tuple<at::Tensor, at::Tensor> DeviceSortStable(
+    const at::Tensor& self, ::std::optional<bool> stable, int64_t dim, bool descending) {
+  auto r = ::flagos::nvidia::TrySort(self, dim, descending, stable);
+  if (std::get<0>(r).defined()) return r;
+  return at::native::flagos::sort_stable_dispatcher(self, stable, dim, descending);
+}
+
+at::Tensor DeviceEqTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Eq); r.defined()) return r;
+  return at::native::flagos::eq_tensor_dispatcher(a, b);
+}
+at::Tensor DeviceNeTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Ne); r.defined()) return r;
+  return at::native::flagos::ne_tensor_dispatcher(a, b);
+}
+at::Tensor DeviceLtTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Lt); r.defined()) return r;
+  return at::native::flagos::lt_tensor_dispatcher(a, b);
+}
+at::Tensor DeviceLeTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Le); r.defined()) return r;
+  return at::native::flagos::le_tensor_dispatcher(a, b);
+}
+at::Tensor DeviceGtTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Gt); r.defined()) return r;
+  return at::native::flagos::gt_tensor_dispatcher(a, b);
+}
+at::Tensor DeviceGeTensor(const at::Tensor& a, const at::Tensor& b) {
+  if (auto r = ::flagos::nvidia::TryCompareTensor(a, b, ::flagos::nvidia::CmpOp::Ge); r.defined()) return r;
+  return at::native::flagos::ge_tensor_dispatcher(a, b);
+}
+
+at::Tensor DeviceEqScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Eq); r.defined()) return r;
+  return at::native::flagos::eq_scalar_dispatcher(a, b);
+}
+at::Tensor DeviceNeScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Ne); r.defined()) return r;
+  return at::native::flagos::ne_scalar_dispatcher(a, b);
+}
+at::Tensor DeviceLtScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Lt); r.defined()) return r;
+  return at::native::flagos::lt_scalar_dispatcher(a, b);
+}
+at::Tensor DeviceLeScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Le); r.defined()) return r;
+  return at::native::flagos::le_scalar_dispatcher(a, b);
+}
+at::Tensor DeviceGtScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Gt); r.defined()) return r;
+  return at::native::flagos::gt_scalar_dispatcher(a, b);
+}
+at::Tensor DeviceGeScalar(const at::Tensor& a, const at::Scalar& b) {
+  if (auto r = ::flagos::nvidia::TryCompareScalar(a, b, ::flagos::nvidia::CmpOp::Ge); r.defined()) return r;
+  return at::native::flagos::ge_scalar_dispatcher(a, b);
+}
+
+at::Tensor DeviceRsubScalar(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  if (auto r = ::flagos::nvidia::TryRsubScalar(self, other, alpha); r.defined()) return r;
+  return at::native::flagos::rsub_scalar_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceNewZeros(
+    const at::Tensor& self,
+    at::IntArrayRef size,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory) {
+  auto options = self.options();
+  if (dtype.has_value()) options = options.dtype(*dtype);
+  if (layout.has_value()) options = options.layout(*layout);
+  if (device.has_value()) options = options.device(*device);
+  if (pin_memory.has_value()) options = options.pinned_memory(*pin_memory);
+  if (options.device().is_privateuseone() && options.layout() == at::kStrided) {
+    auto out = at::empty(size, options);
+    if (::flagos::nvidia::TryZeroInplace(out)) return out;
+  }
+  return at::empty(size, options).zero_();
+}
+
+at::Tensor DeviceSliceBackward(
+    const at::Tensor& grad_output,
+    at::IntArrayRef input_sizes,
+    int64_t dim,
+    int64_t start,
+    int64_t end,
+    int64_t step) {
+  auto out = at::empty(input_sizes, grad_output.options());
+  if (!::flagos::nvidia::TryZeroInplace(out)) {
+    out.zero_();
+  }
+  auto dst = out.slice(dim, start, end, step);
+  if (dst.numel() > 0) {
+    if (!::flagos::nvidia::TryDeviceCopy(grad_output, dst)) {
+      dst.copy_(grad_output);
+    }
+  }
+  return out;
+}
+
+at::Tensor DeviceAllDefault(const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TryAll(self); r.defined()) return r;
+  return at::native::flagos::all_dispatcher(self);
+}
+
+inline c10::Scalar ReadCpuScalarFast(const at::Tensor& t) {
+  switch (t.scalar_type()) {
+    case at::kFloat: return c10::Scalar(*t.const_data_ptr<float>());
+    case at::kDouble: return c10::Scalar(*t.const_data_ptr<double>());
+    case at::kLong: return c10::Scalar(*t.const_data_ptr<int64_t>());
+    case at::kInt: return c10::Scalar(*t.const_data_ptr<int32_t>());
+    case at::kBool: return c10::Scalar(*t.const_data_ptr<bool>());
+    case at::kBFloat16: return c10::Scalar(static_cast<float>(*t.const_data_ptr<at::BFloat16>()));
+    case at::kHalf: return c10::Scalar(static_cast<float>(*t.const_data_ptr<at::Half>()));
+    default: return t.item();
+  }
+}
+
+at::Tensor DeviceMeanDefault(const at::Tensor& self, ::std::optional<at::ScalarType> dtype) {
+  if (auto r = ::flagos::nvidia::TryMeanDim(self, std::nullopt, false, dtype); r.defined()) return r;
+  return at::native::flagos::mean_dispatcher(self, dtype);
+}
+
+at::Tensor DeviceMeanDim(
+    const at::Tensor& self,
+    at::OptionalIntArrayRef dim,
+    bool keepdim,
+    ::std::optional<at::ScalarType> dtype) {
+  if (auto r = ::flagos::nvidia::TryMeanDim(self, dim, keepdim, dtype); r.defined()) return r;
+  return at::native::flagos::mean_dim_dispatcher(self, dim, keepdim, dtype);
+}
+
+at::Tensor DeviceSumDefault(const at::Tensor& self, ::std::optional<at::ScalarType> dtype) {
+  if (auto r = ::flagos::nvidia::TrySumDim(self, std::nullopt, false, dtype); r.defined()) return r;
+  return at::native::flagos::sum_dispatcher(self, dtype);
+}
+
+at::Tensor DeviceSumDimIntList(
+    const at::Tensor& self,
+    at::OptionalIntArrayRef dim,
+    bool keepdim,
+    ::std::optional<at::ScalarType> dtype) {
+  if (auto r = ::flagos::nvidia::TrySumDim(self, dim, keepdim, dtype); r.defined()) return r;
+  return at::native::flagos::sum_dim_intlist_dispatcher(self, dim, keepdim, dtype);
+}
+
+at::Tensor DeviceMulTensor(const at::Tensor& self, const at::Tensor& other) {
+  if (other.dim() == 0 && other.is_cpu() && self.device().is_privateuseone()) {
+    if (auto r = ::flagos::nvidia::TryMulScalar(self, ReadCpuScalarFast(other)); r.defined()) return r;
+  }
+  if (self.dim() == 0 && self.is_cpu() && other.device().is_privateuseone()) {
+    if (auto r = ::flagos::nvidia::TryMulScalar(other, ReadCpuScalarFast(self)); r.defined()) return r;
+  }
+  if (auto r = ::flagos::nvidia::TryFastMul(self, other); r.defined()) return r;
+  if (auto r = ::flagos::nvidia::TryMultiply(self, other); r.defined()) return r;
+  return at::native::flagos::mul_tensor_dispatcher(self, other);
+}
+
+at::Tensor DeviceAddTensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  if (other.dim() == 0 && other.is_cpu() && self.device().is_privateuseone()) {
+    if (auto r = ::flagos::nvidia::TryAddScalar(self, ReadCpuScalarFast(other), alpha); r.defined()) return r;
+  }
+  if (self.dim() == 0 && self.is_cpu() && other.device().is_privateuseone()) {
+    at::Tensor rhs = (!alpha.isComplex() && alpha.toDouble() == 1.0) ? other : ::flagos::nvidia::TryMulScalar(other, alpha);
+    if (rhs.defined()) {
+      if (auto r = ::flagos::nvidia::TryAddScalar(rhs, ReadCpuScalarFast(self), c10::Scalar(1)); r.defined()) return r;
+    }
+  }
+  if (auto r = ::flagos::nvidia::TryAdd(self, other, alpha); r.defined()) return r;
+  return at::native::flagos::add_tensor_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceSubTensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  if (other.dim() == 0 && other.is_cpu() && self.device().is_privateuseone()) {
+    if (auto r = ::flagos::nvidia::TrySubScalar(self, ReadCpuScalarFast(other), alpha); r.defined()) return r;
+  }
+  if (self.dim() == 0 && self.is_cpu() && other.device().is_privateuseone()) {
+    if (auto r = ::flagos::nvidia::TryRsubScalar(other, ReadCpuScalarFast(self), alpha); r.defined()) return r;
+  }
+  if (auto r = ::flagos::nvidia::TrySub(self, other, alpha); r.defined()) return r;
+  return at::native::flagos::sub_tensor_dispatcher(self, other, alpha);
+}
+
+at::Tensor DeviceWhereSelf(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other) {
+  if (auto r = ::flagos::nvidia::TryWhere(condition, self, other); r.defined()) return r;
+  return at::native::flagos::where_self_dispatcher(condition, self, other);
+}
+
+at::Tensor DeviceSiluBackward(const at::Tensor& grad_output, const at::Tensor& self) {
+  if (auto r = ::flagos::nvidia::TrySiluBackward(grad_output, self); r.defined()) return r;
+  return at::native::flagos::silu_backward_dispatcher(grad_output, self);
+}
+
+at::Tensor DeviceCat(const at::ITensorListRef& tensors, int64_t dim) {
+  if (auto r = ::flagos::nvidia::TryCat(tensors, dim); r.defined()) return r;
+  return at::native::flagos::cat_dispatcher(tensors, dim);
+}
+
+at::Tensor& DeviceZeroInplace(at::Tensor& self) {
+  if (::flagos::nvidia::TryZeroInplace(self)) return self;
+  return at::native::flagos::zero_inplace_dispatcher(self);
+}
+
+at::Tensor DeviceChunkCat(at::TensorList tensors, int64_t dim, int64_t num_chunks) {
+  auto out = ::flagos::nvidia::TryChunkCat(tensors, dim, num_chunks);
+  TORCH_CHECK(out.defined(), "NVIDIA DeviceChunkCat failed");
+  return out;
+}
+
+at::Tensor& DeviceChunkCatOut(
+    at::TensorList tensors, int64_t dim, int64_t num_chunks, at::Tensor& out) {
+  TORCH_CHECK(::flagos::nvidia::TryChunkCatOut(tensors, dim, num_chunks, out),
+              "NVIDIA DeviceChunkCatOut failed");
+  return out;
+}
+
+void DeviceForeachCopyInplace(at::TensorList self, at::TensorList src, bool non_blocking) {
+  ::flagos::nvidia::TryForeachCopyInplace(self, src, non_blocking);
+}
+
+::std::tuple<at::Tensor, at::Tensor> DeviceNllLossForward(
+    const at::Tensor& self,
+    const at::Tensor& target,
+    const ::std::optional<at::Tensor>& weight,
+    int64_t reduction,
+    int64_t ignore_index) {
+  ::std::tuple<at::Tensor, at::Tensor> res;
+  if (::flagos::nvidia::TryNllLossForward(self, target, weight, reduction, ignore_index, res)) {
+    return res;
+  }
+  return at::native::flagos::nll_loss_forward_dispatcher(self, target, weight, reduction, ignore_index);
+}
+
+at::Tensor DeviceNllLossBackward(
+    const at::Tensor& grad_output,
+    const at::Tensor& self,
+    const at::Tensor& target,
+    const ::std::optional<at::Tensor>& weight,
+    int64_t reduction,
+    int64_t ignore_index,
+    const at::Tensor& total_weight) {
+  if (auto gx = ::flagos::nvidia::TryNllLossBackward(
+          grad_output, self, target, weight, reduction, ignore_index, total_weight);
+      gx.defined()) {
+    return gx;
+  }
+  return at::native::flagos::nll_loss_backward_dispatcher(
+      grad_output, self, target, weight, reduction, ignore_index, total_weight);
+}
+#endif
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", WrapperEmptyMemoryFormat);
   m.impl("empty_strided", WrapperEmptyStrided);
@@ -1387,6 +1891,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("view", WrapperView);
   m.impl("expand", WrapperExpand);
   m.impl("narrow", WrapperNarrow);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("isfinite", DeviceIsFinite);
+#endif
   m.impl("unfold", WrapperUnfold);
   m.impl("contiguous", WrapperContiguous);
   m.impl("clone", WrapperClone);
@@ -1506,6 +2013,78 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("_conj_physical.out", DeviceConjPhysicalOut);
   m.impl("conj_physical.out", DeviceConjPhysicalOut);
+  m.impl("mul.Scalar", DeviceMulScalar);
+  m.impl("mul_.Scalar", DeviceMulInplaceScalar);
+  m.impl("add_.Scalar", DeviceAddInplaceScalar);
+  m.impl("sub.Scalar", DeviceSubScalar);
+  m.impl("sub_.Scalar", DeviceSubInplaceScalar);
+  m.impl("div.Scalar", DeviceDivScalar);
+  m.impl("div_.Scalar", DeviceDivInplaceScalar);
+  m.impl("div.Tensor", DeviceDivTensor);
+  m.impl("neg", DeviceNeg);
+  m.impl("relu", DeviceRelu);
+  m.impl("sqrt", DeviceSqrt);
+  m.impl("isfinite", DeviceIsFinite);
+  m.impl("masked_fill_.Scalar", DeviceMaskedFillInplaceScalar);
+  m.impl("lerp_.Scalar", DeviceLerpInplaceScalar);
+  m.impl("addcmul_", DeviceAddcmulInplace);
+  m.impl("addcdiv_", DeviceAddcdivInplace);
+  m.impl("native_layer_norm", DeviceNativeLayerNorm);
+  m.impl("native_layer_norm_backward", DeviceNativeLayerNormBackward);
+  m.impl("add.Scalar", DeviceAddScalar);
+  m.impl("add_.Tensor", DeviceAddInplaceTensor);
+  m.impl("zeros", DeviceZeros);
+  m.impl("zeros_like", DeviceZerosLike);
+  m.impl("new_zeros", DeviceNewZeros);
+  m.impl("rsub.Scalar", DeviceRsubScalar);
+  m.impl("slice_backward", DeviceSliceBackward);
+  m.impl("all", DeviceAllDefault);
+  m.impl("sum", DeviceSumDefault);
+  m.impl("sum.dim_IntList", DeviceSumDimIntList);
+  m.impl("mean", DeviceMeanDefault);
+  m.impl("mean.dim", DeviceMeanDim);
+  m.impl("silu", DeviceSilu);
+  m.impl("pow.Tensor_Scalar", DevicePowTensorScalar);
+  m.impl("rsqrt", DeviceRsqrt);
+  m.impl("exp", DeviceExp);
+  m.impl("sigmoid", DeviceSigmoid);
+  m.impl("bitwise_and.Tensor", DeviceBitwiseAndTensor);
+  m.impl("bitwise_or.Tensor", DeviceBitwiseOrTensor);
+  m.impl("sort", DeviceSort);
+  m.impl("sort.stable", DeviceSortStable);
+  m.impl("eq.Tensor", DeviceEqTensor);
+  m.impl("ne.Tensor", DeviceNeTensor);
+  m.impl("lt.Tensor", DeviceLtTensor);
+  m.impl("le.Tensor", DeviceLeTensor);
+  m.impl("gt.Tensor", DeviceGtTensor);
+  m.impl("ge.Tensor", DeviceGeTensor);
+  m.impl("eq.Scalar", DeviceEqScalar);
+  m.impl("ne.Scalar", DeviceNeScalar);
+  m.impl("lt.Scalar", DeviceLtScalar);
+  m.impl("le.Scalar", DeviceLeScalar);
+  m.impl("gt.Scalar", DeviceGtScalar);
+  m.impl("ge.Scalar", DeviceGeScalar);
+  m.impl("mul.Tensor", DeviceMulTensor);
+  m.impl("add.Tensor", DeviceAddTensor);
+  m.impl("sub.Tensor", DeviceSubTensor);
+  m.impl("where.self", DeviceWhereSelf);
+  m.impl("silu_backward", DeviceSiluBackward);
+  m.impl("cat", DeviceCat);
+  m.impl("zero_", DeviceZeroInplace);
+  m.impl("_chunk_cat", DeviceChunkCat);
+  m.impl("_chunk_cat.out", DeviceChunkCatOut);
+  m.impl("_foreach_copy_", DeviceForeachCopyInplace);
+  m.impl("nll_loss_forward", DeviceNllLossForward);
+  m.impl("nll_loss_backward", DeviceNllLossBackward);
+  m.impl("mse_loss_backward",
+         [](const at::Tensor& grad_output, const at::Tensor& self,
+            const at::Tensor& target, int64_t reduction) -> at::Tensor {
+           if (auto res = ::flagos::nvidia::TryMseLossBackward(grad_output, self, target, reduction);
+               res.defined()) {
+             return res;
+           }
+           return at::mse_loss_backward(grad_output.cpu(), self.cpu(), target.cpu(), reduction).to(self.device());
+         });
 #endif
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
@@ -1580,6 +2159,26 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     !defined(FLAGOS_REGISTER_TILEOPS)
 TORCH_LIBRARY_FRAGMENT(flagos, m) {
   m.def("_has_software_scaled_mm() -> bool", [] { return true; });
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("qwen_rmsnorm_fwd(Tensor x, Tensor weight, float eps) -> (Tensor, Tensor)");
+  m.def("qwen_rmsnorm_bwd(Tensor dy, Tensor x, Tensor weight, Tensor rstd) -> (Tensor, Tensor)");
+  m.def("qwen_gated_rmsnorm_fwd(Tensor x, Tensor gate, Tensor weight, float eps) -> (Tensor, Tensor)");
+  m.def("qwen_gated_rmsnorm_bwd(Tensor dy, Tensor x, Tensor gate, Tensor weight, Tensor rstd) -> (Tensor, Tensor, Tensor)");
+  m.def("fused_silu_mul_fwd(Tensor gate, Tensor up) -> Tensor");
+  m.def("fused_silu_mul_bwd(Tensor dout, Tensor gate, Tensor up) -> (Tensor, Tensor)");
+}
+
+TORCH_LIBRARY_IMPL(flagos, PrivateUse1, m) {
+  m.impl("qwen_rmsnorm_fwd", &::flagos::nvidia::QwenRMSNormFwd);
+  m.impl("qwen_rmsnorm_bwd", &::flagos::nvidia::QwenRMSNormBwd);
+  m.impl("qwen_gated_rmsnorm_fwd", &::flagos::nvidia::QwenGatedRMSNormFwd);
+  m.impl("qwen_gated_rmsnorm_bwd", &::flagos::nvidia::QwenGatedRMSNormBwd);
+  m.impl("fused_silu_mul_fwd", &::flagos::nvidia::FusedSiluMulFwd);
+  m.impl("fused_silu_mul_bwd", &::flagos::nvidia::FusedSiluMulBwd);
 }
 #endif
 

@@ -25,6 +25,9 @@
 #include <cstdint>
 #include <optional>
 #include "device_boxing.h"
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/copy.h"
+#endif
 #if defined(FLAGOS_NATIVE_HOSTS) && ( \
     defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
@@ -178,6 +181,9 @@ static bool TsingMicroGemsCast(at::ScalarType source, at::ScalarType target) {
 #endif
 
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (::flagos::nvidia::TryDeviceCopy(src, dst)) return true;
+#endif
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
   static thread_local bool active = false;
   if (active || !src.device().is_privateuseone() || src.device() != dst.device() ||
@@ -729,7 +735,7 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
 #elif defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
   if (TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #endif
-#if defined(USE_DCU) || defined(USE_MUSA)
+#if defined(USE_DCU) || defined(USE_MUSA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
   // The synchronous runtime spelling can enqueue D2D work on the legacy queue.
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
@@ -822,6 +828,7 @@ at::Tensor _copy_from(
       }
     } else {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      if (::flagos::nvidia::TryDeviceCopy(self, dst)) return dst;
       if (TryGemsDeviceCopy(self, dst)) return dst;
 #endif
 #if defined(FLAGOS_MUSA_KERNEL)
@@ -902,8 +909,24 @@ at::Tensor _copy_from(
         packed.sizes(), packed.strides(), packed.options().device(at::kCPU));
     const size_t nbytes = packed.numel() * packed.element_size();
     if (nbytes > 0) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      int cur_dev = -1;
+      std::optional<c10::DeviceGuard> dguard;
+      if (::GetDevice(&cur_dev) == Success && cur_dev != packed.device().index()) {
+        dguard.emplace(packed.device());
+      }
+      auto stream = ::GetCurrentStreamForDevice(packed.device().index());
+      TORCH_CHECK(
+          ::MemcpyAsync(host.data_ptr(), packed.data_ptr(), nbytes, MemcpyDeviceToHost, stream) == Success,
+          "flagos: async D2H memcpy failed");
+      if (!(non_blocking && direct && dst.is_pinned())) {
+        TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                    "flagos: D2H stream sync failed");
+      }
+#else
       BlockingMemcpy(
           host.data_ptr(), packed.data_ptr(), nbytes, MemcpyDeviceToHost, packed);
+#endif
     }
     if (!direct) {
       at::native::copy_(const_cast<at::Tensor&>(dst), host, false);
@@ -951,6 +974,37 @@ at::Tensor _copy_from(
   // because exactly one of the four branches below has a flagos source. On a
   // CUDA-platform backend a flagos tensor's index is the CUDA index of the same
   // physical device, so a "CUDA" destination binds correctly too.
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (self.is_cpu() && dst.is_privateuseone()) {
+    if (nbytes > 0) {
+      int cur_dev = -1;
+      std::optional<c10::DeviceGuard> dguard;
+      if (::GetDevice(&cur_dev) == Success && cur_dev != dst.device().index()) {
+        dguard.emplace(dst.device());
+      }
+      auto stream = ::GetCurrentStreamForDevice(dst.device().index());
+      if (dst.is_contiguous()) {
+        TORCH_CHECK(
+            ::MemcpyAsync(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice, stream) == Success,
+            "flagos: async H2D memcpy failed");
+      } else {
+        auto tmp = at::empty(self_contig.sizes(), dst.options());
+        TORCH_CHECK(
+            ::MemcpyAsync(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice, stream) == Success,
+            "flagos: async H2D memcpy (tmp) failed");
+        if (!::flagos::nvidia::TryDeviceCopy(tmp, dst)) {
+          at::native::flagos::_copy_from(tmp, dst, false);
+        }
+      }
+      if (self_contig.is_pinned() && !non_blocking) {
+        TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                    "flagos: H2D pinned stream sync failed");
+      }
+    }
+    return dst;
+  }
+#endif
+
   BlockingCopyGuard barrier(self_contig.is_privateuseone() ? self_contig : dst);
 
   if (self.is_cpu() && dst.is_privateuseone()) {
@@ -1038,12 +1092,29 @@ at::Scalar _local_scalar_dense(const at::Tensor& self) {
   // It also has to be issued while *self's* device is current -- `.item()` is the
   // most common host read in a model (loss printing, `if loss > x`, schedulers)
   // and is usually called on a tensor whose device is not the ambient one.
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  {
+    int cur_dev = -1;
+    std::optional<c10::DeviceGuard> dguard;
+    if (::GetDevice(&cur_dev) == Success && cur_dev != self.device().index()) {
+      dguard.emplace(self.device());
+    }
+    auto stream = ::GetCurrentStreamForDevice(self.device().index());
+    TORCH_CHECK(
+        ::MemcpyAsync(cpu_tensor.data_ptr(), self.data_ptr(), self.element_size(),
+                      MemcpyDeviceToHost, stream) == Success,
+        "flagos: async _local_scalar_dense failed");
+    TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                "flagos: _local_scalar_dense stream sync failed");
+  }
+#else
   BlockingMemcpy(
       cpu_tensor.data_ptr(),
       self.data_ptr(),
       self.element_size(),
       MemcpyDeviceToHost,
       self);
+#endif
   return cpu_tensor.item();
 }
 
@@ -1313,6 +1384,11 @@ at::Tensor _to_copy(
       //
       // The native copy kernel has no UInt16/UInt32/UInt64 case either way, so
       // those casts take the host round-trip on both builds.
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      if (::flagos::nvidia::TryDeviceCopy(self_contig, result)) {
+        // Native CUDA on-device cast succeeded.
+      } else
+#endif
       if (cast_needs_cpu_roundtrip(self_contig.scalar_type(), dtype)) {
         strided_copy_cast_via_cpu(self_contig, result);
       } else {
@@ -1330,6 +1406,12 @@ at::Tensor _to_copy(
           self_contig.options().device(c10::Device(c10::kPrivateUse1, device_index)));
       size_t nbytes = self_contig.numel() * self_contig.element_size();
       if (nbytes > 0) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+        if (self_contig.device().index() == device_index &&
+            ::flagos::nvidia::TryDeviceCopy(self_contig, result)) {
+          // Async same-device D2D copy without host sync.
+        } else
+#endif
         // `device` may name a different flagos device than self's, which is the
         // cross-device case `device_map="auto"` hits on every forward.
         CrossDeviceMemcpy(
@@ -1356,6 +1438,25 @@ at::Tensor _to_copy(
         src_contig.options().device(c10::Device(c10::kPrivateUse1, device_index)));
     size_t nbytes = src_contig.numel() * src_contig.element_size();
     if (nbytes > 0) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      if (src.is_cpu()) {
+        auto stream = ::GetCurrentStreamForDevice(device_index);
+        TORCH_CHECK(
+            ::MemcpyAsync(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice, stream) == Success,
+            "flagos: _to_copy async H2D memcpy failed");
+        if (src_contig.is_pinned() && !non_blocking) {
+          TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                      "flagos: _to_copy pinned H2D stream sync failed");
+        }
+      } else if (src.is_cuda()) {
+        auto stream = ::GetCurrentStreamForDevice(device_index);
+        TORCH_CHECK(
+            ::MemcpyAsync(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyDeviceToDevice, stream) == Success,
+            "flagos: _to_copy async D2D memcpy failed");
+      } else {
+        TORCH_CHECK(false, "_to_copy: unsupported source device ", self.device());
+      }
+#else
       BlockingCopyGuard barrier(result);
       if (src.is_cpu()) {
         Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);
@@ -1364,6 +1465,7 @@ at::Tensor _to_copy(
       } else {
         TORCH_CHECK(false, "_to_copy: unsupported source device ", self.device());
       }
+#endif
     }
   } else {
     at::Tensor cpu_tensor = self.to(at::kCPU).to(dtype);

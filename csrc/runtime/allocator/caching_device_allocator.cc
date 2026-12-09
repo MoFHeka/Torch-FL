@@ -44,8 +44,180 @@
 
 #include <algorithm>
 #include <flagos_env.h>
+#if defined(FLAGOS_ACCEL_CUDA)
+#include <cuda.h>
+#include <cuda_runtime.h>
+#endif
 
 namespace c10::flagos {
+
+
+#if defined(FLAGOS_ACCEL_CUDA)
+struct ExpandableSegment {
+  int device = 0;
+  Stream_t stream = nullptr;
+  CUdeviceptr base_ptr = 0;
+  size_t max_size = 0;
+  size_t chunk_size = 0;
+  size_t mapped_frontier = 0;
+  size_t unmapped_bytes = 0;
+  std::vector<CUmemGenericAllocationHandle> handles;
+  Block* tail_block = nullptr;
+  CUmemAllocationProp prop{};
+  CUmemAccessDesc access_desc{};
+
+  static bool is_enabled() {
+    static bool enabled = []() { const char* v = std::getenv("FLAGOS_EXPANDABLE_SEGMENTS"); return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N')); }();
+    return enabled;
+  }
+
+  static std::unique_ptr<ExpandableSegment> create(int device, Stream_t stream) {
+    if (!is_enabled()) return nullptr;
+    if (cudaSetDevice(device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
+    }
+    // Ensure primary CUDA context is initialized before driver VMM calls.
+    (void)cudaFree(nullptr);
+
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, device) != CUDA_SUCCESS) return nullptr;
+    int vmm_supported = 0;
+    if (cuDeviceGetAttribute(
+            &vmm_supported,
+            CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            cu_dev) != CUDA_SUCCESS ||
+        !vmm_supported) {
+      return nullptr;
+    }
+
+    auto seg = std::make_unique<ExpandableSegment>();
+    seg->device = device;
+    seg->stream = stream;
+    seg->prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    seg->prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    seg->prop.location.id = device;
+    seg->access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    seg->access_desc.location.id = device;
+    seg->access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+
+    size_t gran = 0;
+    if (cuMemGetAllocationGranularity(
+            &gran, &seg->prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+        gran == 0 || (kRoundLarge % gran) != 0) {
+      return nullptr;
+    }
+    seg->chunk_size = ((kLargeBuffer + gran - 1) / gran) * gran;
+
+    size_t free_mem = 0, total_mem = 0;
+    if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) {
+      (void)cudaGetLastError();
+      total_mem = 80ULL << 30;
+    }
+    // Reserve VA space >= max(total_mem, 80 GiB) aligned to chunk_size.
+    size_t target = std::max<size_t>(total_mem, 80ULL << 30);
+    seg->max_size = ((target + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
+
+    if (cuMemAddressReserve(&seg->base_ptr, seg->max_size, gran, 0, 0) != CUDA_SUCCESS) {
+      return nullptr;
+    }
+    seg->handles.assign(seg->max_size / seg->chunk_size, 0);
+    return seg;
+  }
+
+  bool ensure_mapped_range(size_t offset, size_t len, AllocatorStats& stats) {
+    if (len == 0) return true;
+    if (offset + len > max_size) return false;
+    const size_t first_chunk = offset / chunk_size;
+    const size_t last_chunk = (offset + len + chunk_size - 1) / chunk_size;
+    std::vector<size_t> newly_mapped;
+    for (size_t c = first_chunk; c < last_chunk; ++c) {
+      if (handles[c] != 0) continue;
+      CUmemGenericAllocationHandle h = 0;
+      if (cuMemCreate(&h, chunk_size, &prop, 0) != CUDA_SUCCESS) {
+        goto rollback;
+      }
+      const CUdeviceptr va = base_ptr + c * chunk_size;
+      if (cuMemMap(va, chunk_size, 0, h, 0) != CUDA_SUCCESS) {
+        (void)cuMemRelease(h);
+        goto rollback;
+      }
+      if (cuMemSetAccess(va, chunk_size, &access_desc, 1) != CUDA_SUCCESS) {
+        (void)cuMemUnmap(va, chunk_size);
+        (void)cuMemRelease(h);
+        goto rollback;
+      }
+      handles[c] = h;
+      newly_mapped.push_back(c);
+      stats.num_device_malloc++;
+      stats.bytes_reserved += chunk_size;
+      stats.peak_reserved = std::max(stats.peak_reserved, stats.bytes_reserved);
+      if ((c + 1) * chunk_size <= mapped_frontier && unmapped_bytes >= chunk_size) {
+        unmapped_bytes -= chunk_size;
+      }
+    }
+    return true;
+
+  rollback:
+    for (size_t c : newly_mapped) {
+      const CUdeviceptr va = base_ptr + c * chunk_size;
+      (void)cuMemUnmap(va, chunk_size);
+      (void)cuMemRelease(handles[c]);
+      handles[c] = 0;
+      stats.bytes_reserved -= chunk_size;
+      if ((c + 1) * chunk_size <= mapped_frontier) {
+        unmapped_bytes += chunk_size;
+      }
+    }
+    return false;
+  }
+
+  bool unmap_free_range(
+      size_t offset, size_t len, AllocatorStats& stats, bool& synced_stream) {
+    if (len < chunk_size) return false;
+    const size_t first_chunk = (offset + chunk_size - 1) / chunk_size;
+    const size_t last_chunk = (offset + len) / chunk_size;
+    if (first_chunk >= last_chunk) return false;
+    bool released = false;
+    for (size_t c = first_chunk; c < last_chunk; ++c) {
+      if (handles[c] == 0) continue;
+      if (!synced_stream) {
+        (void)cudaSetDevice(device);
+        (void)cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream));
+        synced_stream = true;
+      }
+      const CUdeviceptr va = base_ptr + c * chunk_size;
+      (void)cuMemUnmap(va, chunk_size);
+      (void)cuMemRelease(handles[c]);
+      handles[c] = 0;
+      stats.bytes_reserved -= chunk_size;
+      stats.num_device_free++;
+      unmapped_bytes += chunk_size;
+      released = true;
+    }
+    return released;
+  }
+
+  void destroy() {
+    if (base_ptr == 0) return;
+    (void)cudaSetDevice(device);
+    for (size_t c = 0; c < handles.size(); ++c) {
+      if (handles[c] != 0) {
+        (void)cuMemUnmap(base_ptr + c * chunk_size, chunk_size);
+        (void)cuMemRelease(handles[c]);
+        handles[c] = 0;
+      }
+    }
+    (void)cuMemAddressFree(base_ptr, max_size);
+    base_ptr = 0;
+    tail_block = nullptr;
+  }
+
+  ~ExpandableSegment() { destroy(); }
+};
+#endif
+
+CachingDeviceAllocator::DeviceState::~DeviceState() = default;
 
 // Static singleton pointer for the deleter callback.
 CachingDeviceAllocator* CachingDeviceAllocator::instance_ = nullptr;
@@ -229,22 +401,38 @@ Block* CachingDeviceAllocator::alloc_block(
   BlockPool& pool =
       (alloc_size <= kSmallSize) ? state.small_blocks : state.large_blocks;
 
-  // Try to find a free block in the pool.
-  Block* block = find_free_block(alloc_size, stream, pool, device);
-
-  if (!block) {
-    // No suitable cached block found, allocate from device.
-    // First attempt:
-    if (!alloc_from_device(alloc_size, stream, device, &block)) {
-      // OOM - try to free cached blocks and retry.
-      process_events(state);
-      release_cached_blocks(state);
-      state.stats.num_alloc_retries++;
-
-      if (!alloc_from_device(alloc_size, stream, device, &block)) {
-        // Still OOM after releasing cache.
-        return nullptr;
+  auto try_obtain_block = [&]() -> Block* {
+    Block* b = find_free_block(alloc_size, stream, pool, device);
+    if (b) {
+#if defined(FLAGOS_ACCEL_CUDA)
+      if (b->segment && b->segment->unmapped_bytes > 0) {
+        const size_t offset =
+            reinterpret_cast<uintptr_t>(b->ptr) - static_cast<uintptr_t>(b->segment->base_ptr);
+        if (!b->segment->ensure_mapped_range(offset, alloc_size, state.stats)) {
+          pool.blocks.insert(b);
+          return nullptr;
+        }
       }
+#endif
+      return b;
+    }
+    if (alloc_from_device(alloc_size, stream, device, &b)) {
+      return b;
+    }
+    return nullptr;
+  };
+
+  Block* block = try_obtain_block();
+  if (!block) {
+    // OOM - try to free cached blocks and retry.
+    process_events(state);
+    release_cached_blocks(state);
+    state.stats.num_alloc_retries++;
+
+    block = try_obtain_block();
+    if (!block) {
+      // Still OOM after releasing cache.
+      return nullptr;
     }
   }
 
@@ -336,6 +524,60 @@ bool CachingDeviceAllocator::alloc_from_device(
     Stream_t stream,
     int device,
     Block** out) {
+  auto& state = get_device_state(device);
+#if defined(FLAGOS_ACCEL_CUDA)
+  if (size > kSmallSize && ExpandableSegment::is_enabled()) {
+    auto it = state.expandable_segments.find(stream);
+    if (it == state.expandable_segments.end()) {
+      auto seg = ExpandableSegment::create(device, stream);
+      it = state.expandable_segments.emplace(stream, std::move(seg)).first;
+    }
+    if (ExpandableSegment* seg = it->second.get()) {
+      BlockPool& pool = state.large_blocks;
+      // Fast-path: extend a free tail block in-place so adjacent blocks stay contiguous.
+      if (seg->tail_block && !seg->tail_block->allocated && seg->tail_block->event_count == 0) {
+        Block* tail = seg->tail_block;
+        const size_t tail_offset =
+            reinterpret_cast<uintptr_t>(tail->ptr) - static_cast<uintptr_t>(seg->base_ptr);
+        const size_t need_end = tail_offset + size;
+        const size_t new_frontier = std::max(
+            seg->mapped_frontier,
+            ((need_end + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size);
+        if (new_frontier <= seg->max_size &&
+            seg->ensure_mapped_range(tail_offset, new_frontier - tail_offset, state.stats)) {
+          pool.blocks.erase(tail);
+          tail->size = new_frontier - tail_offset;
+          seg->mapped_frontier = new_frontier;
+          *out = tail;
+          return true;
+        }
+        *out = nullptr;
+        return false;
+      }
+      // Otherwise append a fresh chunk-aligned block at the segment frontier.
+      const size_t start_offset = seg->mapped_frontier;
+      const size_t alloc_chunks =
+          ((size + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
+      if (start_offset + alloc_chunks <= seg->max_size &&
+          seg->ensure_mapped_range(start_offset, alloc_chunks, state.stats)) {
+        void* ptr = reinterpret_cast<void*>(seg->base_ptr + start_offset);
+        Block* block = new Block(device, stream, alloc_chunks, &pool, ptr);
+        block->segment = seg;
+        block->prev = seg->tail_block;
+        if (seg->tail_block) {
+          seg->tail_block->next = block;
+        }
+        seg->tail_block = block;
+        seg->mapped_frontier = start_offset + alloc_chunks;
+        *out = block;
+        return true;
+      }
+      *out = nullptr;
+      return false;
+    }
+  }
+#endif
+
   size_t alloc_size = get_allocation_size(size);
 
   // Ensure device is set correctly.
@@ -348,7 +590,6 @@ bool CachingDeviceAllocator::alloc_from_device(
     return false;
   }
 
-  auto& state = get_device_state(device);
   state.stats.num_device_malloc++;
   state.stats.bytes_reserved += alloc_size;
   state.stats.peak_reserved =
@@ -379,6 +620,7 @@ void CachingDeviceAllocator::try_split_block(Block* block, size_t size) {
       block->pool,
       static_cast<char*>(block->ptr) + size);
 
+  remaining_block->segment = block->segment;
   remaining_block->prev = block;
   remaining_block->next = block->next;
   if (block->next) {
@@ -386,6 +628,11 @@ void CachingDeviceAllocator::try_split_block(Block* block, size_t size) {
   }
   block->next = remaining_block;
   block->size = size;
+#if defined(FLAGOS_ACCEL_CUDA)
+  if (block->segment && block->segment->tail_block == block) {
+    block->segment->tail_block = remaining_block;
+  }
+#endif
 
   // Insert remainder into the pool.
   block->pool->blocks.insert(remaining_block);
@@ -408,6 +655,11 @@ Block* CachingDeviceAllocator::try_merge_blocks(
     if (next->next) {
       next->next->prev = block;
     }
+#if defined(FLAGOS_ACCEL_CUDA)
+    if (next->segment && next->segment->tail_block == next) {
+      next->segment->tail_block = block;
+    }
+#endif
     delete next;
   }
 
@@ -427,6 +679,11 @@ Block* CachingDeviceAllocator::try_merge_blocks(
     }
 
     // block is now absorbed into prev.
+#if defined(FLAGOS_ACCEL_CUDA)
+    if (block->segment && block->segment->tail_block == block) {
+      block->segment->tail_block = prev;
+    }
+#endif
     delete block;
     return prev;
   }
@@ -441,10 +698,27 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
     std::vector<Block*> to_release;
     std::vector<Block*> to_keep;
 
+#if defined(FLAGOS_ACCEL_CUDA)
+    std::unordered_map<ExpandableSegment*, bool> synced_seg;
+#endif
     for (auto* block : pool.blocks) {
       // A block can be recorded after it has returned to the pool. Releasing it
       // while that event is pending would free memory queued work still reads;
       // process_events returns it to the pool once the event completes.
+#if defined(FLAGOS_ACCEL_CUDA)
+      if (block->segment != nullptr) {
+        if (block->event_count == 0) {
+          const size_t offset = reinterpret_cast<uintptr_t>(block->ptr) -
+              static_cast<uintptr_t>(block->segment->base_ptr);
+          if (block->segment->unmap_free_range(
+                  offset, block->size, state.stats, synced_seg[block->segment])) {
+            released = true;
+          }
+        }
+        to_keep.push_back(block);
+        continue;
+      }
+#endif
       if (block->event_count == 0 && !block->is_split()) {
         to_release.push_back(block);
       } else {

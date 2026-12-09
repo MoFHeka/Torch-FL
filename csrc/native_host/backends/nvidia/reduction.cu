@@ -161,7 +161,7 @@ struct ReadPackedScore {
   __host__ __device__ uint64_t operator()(int offset) const {
     constexpr uint32_t sign = 0x80000000u;
     constexpr uint32_t infinity = 0x7f800000u;
-    const auto bits = cuda::std::bit_cast<uint32_t>(input[offset]);
+    const auto bits = __builtin_bit_cast(uint32_t, input[offset]);
     const auto magnitude = bits & ~sign;
     // Order negative and positive floats, make both zeros equal, and rank
     // both signs of NaN above infinity. The low word selects the first tie.

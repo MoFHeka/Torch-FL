@@ -81,9 +81,13 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     std::unordered_set<Block*> active_blocks;
     // Events waiting to be processed: (event, block)
     std::deque<std::pair<Event_t, Block*>> outstanding_events;
+#if defined(FLAGOS_ACCEL_CUDA)
+    std::unordered_map<Stream_t, std::unique_ptr<ExpandableSegment>> expandable_segments;
+#endif
     AllocatorStats stats;
 
     DeviceState() = default;
+    ~DeviceState();
   };
 
   // Allocate a block from the cache or device.

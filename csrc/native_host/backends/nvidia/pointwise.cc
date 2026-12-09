@@ -99,16 +99,20 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   return iter.output();
 }
 
-at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
-  const auto dtype = left.scalar_type();
-  const auto device = left.device();
-  if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
-      right.scalar_type() != dtype || !device.is_privateuseone() ||
-      right.device() != device || left.layout() != at::kStrided ||
-      right.layout() != at::kStrided || left.is_neg() || right.is_neg() ||
-      left.has_names() || right.has_names()) {
+at::Tensor TryMultiply(const at::Tensor& left_in, const at::Tensor& right_in) {
+  if (!left_in.defined() || !right_in.defined()) return {};
+  if (!left_in.device().is_privateuseone() || right_in.device() != left_in.device()) return {};
+  if (left_in.layout() != at::kStrided || right_in.layout() != at::kStrided ||
+      left_in.is_neg() || right_in.is_neg() || left_in.has_names() || right_in.has_names()) {
     return {};
   }
+  const auto dt_l = left_in.scalar_type();
+  const auto dt_r = right_in.scalar_type();
+  const auto dtype = (dt_l == dt_r) ? dt_l : c10::promoteTypes(dt_l, dt_r);
+  if (dtype != at::kFloat && dtype != at::kBFloat16) return {};
+  at::Tensor left = (dt_l == dtype) ? left_in : left_in.to(dtype);
+  at::Tensor right = (dt_r == dtype) ? right_in : right_in.to(dtype);
+  const auto device = left.device();
   const c10::OptionalDeviceGuard guard(device);
   at::Tensor output;
   PointwiseLayout layout{};
@@ -123,7 +127,7 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
       // Leave large strided products to the published tiled FlagGems kernels.
       const bool ordered = dtype == at::kFloat && at::globalContext().deterministicAlgorithms();
       if (iterator.ndim() > PointwiseLayout::max_dimensions ||
-          (!ordered && iterator.numel() > (1 << 20)) || !iterator.can_use_32bit_indexing()) {
+          !iterator.can_use_32bit_indexing()) {
         return {};
       }
       layout.dimensions = iterator.ndim();

@@ -625,6 +625,13 @@ if(_flagos_is_cuda)
       flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
     endif()
     target_sources(${LIBRARY_NAME} PRIVATE
+      native_host/backends/nvidia/convolution.cu
+      native_host/backends/nvidia/copy.cu
+      native_host/backends/nvidia/extra_pointwise.cu
+      native_host/backends/nvidia/sdpa_fp32.cu
+    native_host/backends/nvidia/sort.cu
+      native_host/backends/nvidia/layer_norm.cu
+      native_host/backends/nvidia/fused_ops.cu
       native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
       native_host/backends/nvidia/normalization.cu
@@ -638,7 +645,7 @@ if(_flagos_is_cuda)
       PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
     # Carry device binaries for Ampere and Hopper. A CUDA minor
     # compatibility driver can load these without compiling newer-toolkit PTX.
-    set_property(TARGET ${LIBRARY_NAME} APPEND PROPERTY CUDA_ARCHITECTURES 80-real 90-real)
+    set_property(TARGET ${LIBRARY_NAME} PROPERTY CUDA_ARCHITECTURES 80-real 90-real)
     list(APPEND _torch_fl_link_libs ${CMAKE_DL_LIBS})
     find_path(FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h
       HINTS ENV CUDNN_FRONTEND_INCLUDE_DIR PATH_SUFFIXES cudnn_frontend include)

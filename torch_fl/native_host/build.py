@@ -517,7 +517,10 @@ class HostSource(ast.NodeTransformer):
 
 
 def source_module(module, package, modules=()):
-    path = Path(inspect.getsourcefile(module))
+    _gsf = inspect.getsourcefile(module)
+    if _gsf is None:
+        return None
+    path = Path(_gsf)
     published = path.read_bytes()
     source = importlib.util.decode_source(published)
     digest = hashlib.sha256(published).hexdigest()
@@ -700,6 +703,16 @@ if _native_result is not None:
     }
 
 
+
+
+def _safe_in_flag_gems(fn):
+    try:
+        src = inspect.getsourcefile(fn)
+        return src is not None and "flag_gems" in Path(src).parts
+    except TypeError:
+        return False
+
+
 def collect_modules(functions):
     modules = {}
     pending = [importlib.import_module(fn.__module__) for fn in functions]
@@ -726,7 +739,7 @@ def collect_modules(functions):
             fn.__module__.split(".")[0] + ".utils"
             for fn in functions
             if not fn.__module__.startswith("flag_gems")
-            and "flag_gems" in Path(inspect.getsourcefile(fn)).parts
+            and _safe_in_flag_gems(fn)
         }
     )
     while pending:
@@ -746,7 +759,7 @@ def collect_modules(functions):
                 prefixes
             ):
                 pending.append(importlib.import_module(owner))
-        trees = [ast.parse(Path(inspect.getsourcefile(module)).read_text())]
+        _gsf = inspect.getsourcefile(module); trees = [ast.parse(Path(_gsf).read_text())] if _gsf else []
         if all(
             hasattr(module, name)
             for name in (
@@ -974,7 +987,10 @@ def stage_python_hosts(
     )
     cython_extensions.append(Extension(namespace + ".runtime", [str(runtime)]))
     for name, module in sorted(modules.items()):
-        code, record = source_module(module, namespace, modules)
+        _sm = source_module(module, namespace, modules)
+        if _sm is None:
+            continue
+        code, record = _sm
         generated = source_dir / (module_name(name) + ".pyx")
         write_changed(generated, code)
         manifest["modules"][name] = record
@@ -1150,7 +1166,7 @@ def main():
     )
     manifest = {
         "package": namespace,
-        "torch": torch.__version__,
+        "torch": torch.__version__.partition("+")[0] + "+cpu",
         "torch_git_version": torch.version.git_version,
         "torch_cxx11_abi": torch.compiled_with_cxx11_abi(),
         "triton": triton.__version__,

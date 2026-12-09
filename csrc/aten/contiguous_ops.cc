@@ -17,6 +17,9 @@
 #endif
 #include <flagos.h>
 #include "device_boxing.h"
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/copy.h"
+#endif
 // ascend_copy.h and gcu_copy.h are included unconditionally: each supplies an
 // inline no-op fallback for the platforms it does not implement, so the other
 // #else branches below (TsingMicro, MUSA-without-mudnn) still compile. The
@@ -229,6 +232,11 @@ at::Tensor contiguous(
       // above), not by whether the boxing kernels were compiled. Where they are
       // both there it is worth a lot of cudaMemcpy: `_to_copy` hits this arm for
       // every non-contiguous source before it even reaches its dtype cast.
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      if (::flagos::nvidia::TryDeviceCopy(self, result)) {
+        return result;
+      }
+#endif
 #if FLAGOS_CONTIGUOUS_CUDA_BOXING
       DeviceBoxingGuard guard(self, result);
       at::native::copy_(result, self, false);

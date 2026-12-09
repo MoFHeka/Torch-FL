@@ -407,13 +407,33 @@ bool RegisterFastPlan(const std::string& op, const std::string& kernel, const vo
   if (grid_x <= 0 || grid_y <= 0 || grid_z <= 0 || device_index < 0) {
     return false;
   }
-  CUmodule module = nullptr;
-  if (driver.module_load_data(&module, cubin) != CUDA_SUCCESS) {
-    return false;
-  }
   auto plan = std::make_shared<Plan>();
-  if (driver.module_get_function(&plan->fn, module, kernel.c_str()) != CUDA_SUCCESS) {
-    return false;
+  {
+    static auto* mod_mu = new std::mutex();
+    static auto* fn_cache = new std::unordered_map<std::string, CUfunction>();
+    // FNV-1a 64-bit hash over cubin bytes + size + device + kernel name
+    uint64_t h = 1469598103934665603ULL;
+    const auto* bytes = static_cast<const unsigned char*>(cubin);
+    for (size_t i = 0; i < cubin_size; ++i) {
+      h ^= bytes[i];
+      h *= 1099511628211ULL;
+    }
+    std::string ck = std::to_string(device_index) + ":" + std::to_string(cubin_size) + ":" +
+                     std::to_string(h) + ":" + kernel;
+    std::lock_guard<std::mutex> lock(*mod_mu);
+    auto it = fn_cache->find(ck);
+    if (it != fn_cache->end()) {
+      plan->fn = it->second;
+    } else {
+      CUmodule module = nullptr;
+      if (driver.module_load_data(&module, cubin) != CUDA_SUCCESS) {
+        return false;
+      }
+      if (driver.module_get_function(&plan->fn, module, kernel.c_str()) != CUDA_SUCCESS) {
+        return false;
+      }
+      fn_cache->emplace(std::move(ck), plan->fn);
+    }
   }
   plan->kernel = kernel;
   plan->grid[0] = static_cast<unsigned>(grid_x);
