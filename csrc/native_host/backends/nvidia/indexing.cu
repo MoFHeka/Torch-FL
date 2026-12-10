@@ -8,10 +8,14 @@
 #include <ATen/WrapDimUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/ScatterGatherChecks.h>
+#include <ATen/ops/broadcast_tensors.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/full.h>
+#include <ATen/ops/zeros.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/util/accumulate.h>
+#include "aten/generated/ops.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <flagos.h>
@@ -463,3 +467,39 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 }
 
 }  // namespace flagos::nvidia
+
+namespace at::native::flagos {
+namespace {
+
+at::Tensor MaskedScatterBackwardNvidia(
+    const at::Tensor& grad_output,
+    const at::Tensor& mask,
+    at::IntArrayRef sizes) {
+  const c10::DeviceGuard guard(grad_output.device());
+  const int64_t numel = c10::multiply_integers(sizes);
+  if (numel == 0 || grad_output.numel() == 0 || mask.numel() == 0) {
+    return at::zeros(sizes, grad_output.options());
+  }
+  const auto bool_mask = mask.scalar_type() == at::kBool ? mask : mask.to(at::kBool);
+  auto bcast = at::broadcast_tensors({grad_output, bool_mask});
+  auto selected = bcast[0].contiguous().masked_select(bcast[1].contiguous());
+  if (selected.numel() == numel) {
+    return selected.view(sizes);
+  }
+  auto out = at::zeros({numel}, grad_output.options());
+  const int64_t copy_n = std::min<int64_t>(selected.numel(), numel);
+  if (copy_n > 0) {
+    out.narrow(0, 0, copy_n).copy_(selected.narrow(0, 0, copy_n));
+  }
+  return out.view(sizes);
+}
+
+}  // namespace
+
+REGISTER_IMPL_TO_DISPATCHER(
+    MaskedScatterBackwardFn,
+    masked_scatter_backward_dispatcher,
+    Backend::kNvidia,
+    MaskedScatterBackwardNvidia)
+
+}  // namespace at::native::flagos
