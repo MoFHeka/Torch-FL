@@ -919,4 +919,135 @@ at::Tensor TryCuDnnAttentionAutograd(
   return CuDnnSdpaNoBiasFn::apply(query, key, value, causal, use_pad_mask, sq_pad, sk_pad, resolved_scale);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+CuDnnFlashAttnPaddedFwd(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    const std::optional<at::Tensor>& seq_len, const std::optional<at::Tensor>& left_pad,
+    bool causal, double scale) {
+  TORCH_CHECK(ValidateInputs(query, key, value, /*enable_gqa=*/true),
+              "CuDnnFlashAttnPaddedFwd: invalid inputs");
+  const auto device = query.device();
+  const c10::OptionalDeviceGuard guard(device);
+  const int64_t B = query.size(0);
+  const int64_t sq_orig = query.size(2);
+  const int64_t sk_orig = key.size(2);
+  const int64_t sq_pad = BucketSeqLen(sq_orig);
+  const int64_t sk_pad = BucketSeqLen(sk_orig);
+
+  at::Tensor sl_1d, sl_4d;
+  if (seq_len && seq_len->defined()) {
+    sl_1d = seq_len->to(device, at::kInt).contiguous().view({B});
+    sl_4d = sl_1d.view({B, 1, 1, 1});
+  } else {
+    auto* state = GetDevicePlans(device.index());
+    TORCH_CHECK(state != nullptr, "cuDNN handle unavailable in CuDnnFlashAttnPaddedFwd");
+    std::lock_guard<std::mutex> lock(state->mu);
+    sl_4d = GetSeqLenTensor(state, B, sq_orig, device);
+  }
+  at::Tensor lp_1d;
+  if (left_pad && left_pad->defined()) {
+    lp_1d = left_pad->to(device, at::kInt).contiguous().view({B});
+  }
+
+  at::Tensor q_p, k_p, v_p;
+  if (!lp_1d.defined() && !sl_1d.defined() && sq_orig == sq_pad && sk_orig == sk_pad) {
+    q_p = query.is_contiguous() ? query : query.contiguous();
+    k_p = key.is_contiguous() ? key : key.contiguous();
+    v_p = value.is_contiguous() ? value : value.contiguous();
+  } else {
+    q_p = TryShiftPadSeqDim(query, lp_1d, sl_1d, sq_pad);
+    k_p = TryShiftPadSeqDim(key, lp_1d, sl_1d, sk_pad);
+    v_p = TryShiftPadSeqDim(value, lp_1d, sl_1d, sk_pad);
+  }
+
+  auto [out_p, stats] = ExecuteForwardWithStats(
+      q_p, k_p, v_p, at::Tensor(), sl_4d, sl_4d, causal, /*use_padding_mask=*/true, scale);
+  auto out_bshd = TryUnshiftSeqDim(out_p, lp_1d, sl_1d, sq_orig, /*transpose_bshd=*/true);
+  return {out_bshd, q_p, k_p, v_p, out_p, stats, sl_4d};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+CuDnnFlashAttnPaddedBwd(
+    const at::Tensor& grad_out_bshd,
+    const at::Tensor& q_p, const at::Tensor& k_p, const at::Tensor& v_p,
+    const at::Tensor& out_p, const at::Tensor& stats, const at::Tensor& sl_q,
+    const std::optional<at::Tensor>& left_pad,
+    int64_t sq_orig, int64_t sk_orig, bool causal, double scale) {
+  const auto device = q_p.device();
+  const c10::OptionalDeviceGuard guard(device);
+  const int64_t B = q_p.size(0);
+  at::Tensor lp_1d;
+  if (left_pad && left_pad->defined()) {
+    lp_1d = left_pad->to(device, at::kInt).contiguous().view({B});
+  }
+  auto sl_1d = sl_q.view({B});
+  auto go_bhsd = grad_out_bshd.transpose(1, 2);
+  auto go_p = TryShiftPadSeqDim(go_bhsd, lp_1d, sl_1d, q_p.size(2));
+  auto [dq_p, dk_p, dv_p] = ExecuteBackward(
+      q_p, k_p, v_p, out_p, stats, at::Tensor(), sl_q, sl_q, go_p, causal,
+      /*use_padding_mask=*/true, scale);
+  auto dq = TryUnshiftSeqDim(dq_p, lp_1d, sl_1d, sq_orig, /*transpose_bshd=*/false);
+  auto dk = TryUnshiftSeqDim(dk_p, lp_1d, sl_1d, sk_orig, /*transpose_bshd=*/false);
+  auto dv = TryUnshiftSeqDim(dv_p, lp_1d, sl_1d, sk_orig, /*transpose_bshd=*/false);
+  return {dq, dk, dv};
+}
+
+namespace {
+int64_t BucketVarlenBatch(int64_t b) {
+  if (b <= 1) return 1;
+  if (b <= 4) return 4;
+  if (b <= 8) return 8;
+  if (b <= 14) return 14;
+  if (b <= 24) return 24;
+  return ((b + 15) / 16) * 16;
+}
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+CuDnnFlashAttnVarlenFwd(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    const at::Tensor& cu_seqlens, int64_t max_seqlen, bool causal, double scale) {
+  TORCH_CHECK(query.dim() == 4 && query.size(0) == 1 &&
+              ValidateInputs(query, key, value, /*enable_gqa=*/true),
+              "CuDnnFlashAttnVarlenFwd: invalid inputs");
+  const auto device = query.device();
+  const c10::OptionalDeviceGuard guard(device);
+  auto cu = cu_seqlens.to(device, at::kInt).contiguous().view({-1});
+  const int64_t B = cu.numel() - 1;
+  TORCH_CHECK(B > 0, "CuDnnFlashAttnVarlenFwd: empty cu_seqlens");
+  const int64_t b_pad = BucketVarlenBatch(B);
+  const int64_t total_s = query.size(2);
+  const int64_t s_pad = BucketSeqLen(max_seqlen);
+
+  auto sl_4d = at::full({b_pad, 1, 1, 1}, 1, cu.options());
+  sl_4d.narrow(0, 0, B).copy_((cu.narrow(0, 1, B) - cu.narrow(0, 0, B)).view({B, 1, 1, 1}));
+  auto q_p = TryPackVarlenSeq(query, cu, b_pad, s_pad);
+  auto k_p = TryPackVarlenSeq(key, cu, b_pad, s_pad);
+  auto v_p = TryPackVarlenSeq(value, cu, b_pad, s_pad);
+  auto [out_p, stats] = ExecuteForwardWithStats(
+      q_p, k_p, v_p, at::Tensor(), sl_4d, sl_4d, causal, /*use_padding_mask=*/true, scale);
+  auto out_bshd = TryUnpackVarlenSeq(out_p, cu, total_s, /*transpose_bshd=*/true);
+  return {out_bshd, q_p, k_p, v_p, out_p, stats, sl_4d};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+CuDnnFlashAttnVarlenBwd(
+    const at::Tensor& grad_out_bshd,
+    const at::Tensor& q_p, const at::Tensor& k_p, const at::Tensor& v_p,
+    const at::Tensor& out_p, const at::Tensor& stats, const at::Tensor& sl_q,
+    const at::Tensor& cu_seqlens, int64_t total_s, bool causal, double scale) {
+  const auto device = q_p.device();
+  const c10::OptionalDeviceGuard guard(device);
+  auto cu = cu_seqlens.to(device, at::kInt).contiguous().view({-1});
+  auto go_bhsd = grad_out_bshd.transpose(1, 2);
+  auto go_p = TryPackVarlenSeq(go_bhsd, cu, q_p.size(0), q_p.size(2));
+  auto [dq_p, dk_p, dv_p] = ExecuteBackward(
+      q_p, k_p, v_p, out_p, stats, at::Tensor(), sl_q, sl_q, go_p, causal,
+      /*use_padding_mask=*/true, scale);
+  auto dq = TryUnpackVarlenSeq(dq_p, cu, total_s, /*transpose_bshd=*/false);
+  auto dk = TryUnpackVarlenSeq(dk_p, cu, total_s, /*transpose_bshd=*/false);
+  auto dv = TryUnpackVarlenSeq(dv_p, cu, total_s, /*transpose_bshd=*/false);
+  return {dq, dk, dv};
+}
+
 }  // namespace flagos::nvidia

@@ -52,6 +52,9 @@
 #include "native_host/backends/nvidia/linalg.h"
 #include "native_host/backends/nvidia/random.h"
 #include "native_host/backends/nvidia/zero_flaggems_ops.h"
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+#include "native_host/backends/nvidia/cudnn_attention.h"
+#endif
 #include "runtime/functions.h"
 #endif
 
@@ -2331,6 +2334,12 @@ TORCH_LIBRARY_FRAGMENT(flagos, m) {
   m.def("qwen_gated_rmsnorm_bwd(Tensor dy, Tensor x, Tensor gate, Tensor weight, Tensor rstd) -> (Tensor, Tensor, Tensor)");
   m.def("fused_silu_mul_fwd(Tensor gate, Tensor up) -> Tensor");
   m.def("fused_silu_mul_bwd(Tensor dout, Tensor gate, Tensor up) -> (Tensor, Tensor)");
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+  m.def("cudnn_flash_attn_padded_fwd(Tensor query, Tensor key, Tensor value, Tensor? seq_len, Tensor? left_pad, bool causal, float scale) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+  m.def("cudnn_flash_attn_padded_bwd(Tensor grad_out_bshd, Tensor q_p, Tensor k_p, Tensor v_p, Tensor out_p, Tensor stats, Tensor sl_q, Tensor? left_pad, int sq_orig, int sk_orig, bool causal, float scale) -> (Tensor, Tensor, Tensor)");
+  m.def("cudnn_flash_attn_varlen_fwd(Tensor query, Tensor key, Tensor value, Tensor cu_seqlens, int max_seqlen, bool causal, float scale) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+  m.def("cudnn_flash_attn_varlen_bwd(Tensor grad_out_bshd, Tensor q_p, Tensor k_p, Tensor v_p, Tensor out_p, Tensor stats, Tensor sl_q, Tensor cu_seqlens, int total_s, bool causal, float scale) -> (Tensor, Tensor, Tensor)");
+#endif
 }
 
 TORCH_LIBRARY_IMPL(flagos, PrivateUse1, m) {
@@ -2340,6 +2349,12 @@ TORCH_LIBRARY_IMPL(flagos, PrivateUse1, m) {
   m.impl("qwen_gated_rmsnorm_bwd", &::flagos::nvidia::QwenGatedRMSNormBwd);
   m.impl("fused_silu_mul_fwd", &::flagos::nvidia::FusedSiluMulFwd);
   m.impl("fused_silu_mul_bwd", &::flagos::nvidia::FusedSiluMulBwd);
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+  m.impl("cudnn_flash_attn_padded_fwd", &::flagos::nvidia::CuDnnFlashAttnPaddedFwd);
+  m.impl("cudnn_flash_attn_padded_bwd", &::flagos::nvidia::CuDnnFlashAttnPaddedBwd);
+  m.impl("cudnn_flash_attn_varlen_fwd", &::flagos::nvidia::CuDnnFlashAttnVarlenFwd);
+  m.impl("cudnn_flash_attn_varlen_bwd", &::flagos::nvidia::CuDnnFlashAttnVarlenBwd);
+#endif
 }
 #endif
 
