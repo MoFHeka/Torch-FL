@@ -838,6 +838,90 @@ bool TryZeroInplace(at::Tensor& self) {
   return true;
 }
 
+namespace {
+template <typename T>
+__global__ void ContiguousFillKernel(T* __restrict__ dst, int64_t n, T val) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    dst[i] = val;
+  }
+}
+
+template <typename T>
+__global__ void StridedFillKernel(T* __restrict__ dst, int64_t n, StridedCopyDesc desc, T val) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    int64_t rem = i;
+    int64_t off = 0;
+    for (int d = desc.ndim - 1; d >= 0; --d) {
+      const int64_t sz = desc.sizes[d];
+      const int64_t coord = rem % sz;
+      rem /= sz;
+      off += coord * desc.dst_strides[d];
+    }
+    dst[off] = val;
+  }
+}
+
+template <typename T>
+void LaunchFill(void* dst, int64_t n, bool dense, const StridedCopyDesc& desc, T val, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
+  if (dense) {
+    ContiguousFillKernel<T><<<blocks, threads, 0, stream>>>(static_cast<T*>(dst), n, val);
+  } else {
+    StridedFillKernel<T><<<blocks, threads, 0, stream>>>(static_cast<T*>(dst), n, desc, val);
+  }
+}
+}  // namespace
+
+bool TryFillScalar(at::Tensor& self, const c10::Scalar& value) {
+  if (!self.defined() || !self.device().is_privateuseone() || self.layout() != at::kStrided ||
+      value.isComplex()) {
+    return false;
+  }
+  const int64_t n = self.numel();
+  if (n == 0) return true;
+  if (!value.isBoolean() && value.toDouble() == 0.0) {
+    return TryZeroInplace(self);
+  }
+  if (!SupportedDtype(self.scalar_type())) return false;
+  const bool dense = self.is_non_overlapping_and_dense();
+  StridedCopyDesc desc{};
+  if (!dense) {
+    if (self.dim() > kCopyMaxDims) return false;
+    int nd = 0;
+    for (int i = 0; i < self.dim(); ++i) {
+      const int64_t sz = self.size(i);
+      if (sz == 1) continue;
+      desc.sizes[nd] = sz;
+      desc.dst_strides[nd] = self.stride(i);
+      ++nd;
+    }
+    if (nd == 0) { desc.ndim = 1; desc.sizes[0] = 1; desc.dst_strides[0] = 0; }
+    else { desc.ndim = nd; }
+  }
+  const c10::OptionalDeviceGuard guard(self.device());
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(self.device().index()));
+  void* ptr = self.mutable_data_ptr();
+  switch (self.scalar_type()) {
+    case at::kFloat:    LaunchFill<float>(ptr, n, dense, desc, value.to<float>(), stream); break;
+    case at::kBFloat16: LaunchFill<__nv_bfloat16>(ptr, n, dense, desc, __float2bfloat16(value.to<float>()), stream); break;
+    case at::kHalf:     LaunchFill<__half>(ptr, n, dense, desc, __float2half(value.to<float>()), stream); break;
+    case at::kDouble:   LaunchFill<double>(ptr, n, dense, desc, value.to<double>(), stream); break;
+    case at::kLong:     LaunchFill<int64_t>(ptr, n, dense, desc, value.to<int64_t>(), stream); break;
+    case at::kInt:      LaunchFill<int32_t>(ptr, n, dense, desc, value.to<int32_t>(), stream); break;
+    case at::kShort:    LaunchFill<int16_t>(ptr, n, dense, desc, value.to<int16_t>(), stream); break;
+    case at::kChar:     LaunchFill<int8_t>(ptr, n, dense, desc, value.to<int8_t>(), stream); break;
+    case at::kByte:     LaunchFill<uint8_t>(ptr, n, dense, desc, value.to<uint8_t>(), stream); break;
+    case at::kBool:     LaunchFill<bool>(ptr, n, dense, desc, value.to<bool>(), stream); break;
+    default: return false;
+  }
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "NVIDIA TryFillScalar kernel failed: ", cudaGetErrorString(err));
+  return true;
+}
+
 
 namespace {
 

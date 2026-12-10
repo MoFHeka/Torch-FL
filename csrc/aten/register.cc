@@ -49,6 +49,10 @@
 #include <ATen/ops/isfinite_native.h>
 #include "native_host/backends/nvidia/copy.h"
 #include "native_host/backends/nvidia/pointwise.h"
+#include "native_host/backends/nvidia/linalg.h"
+#include "native_host/backends/nvidia/random.h"
+#include "native_host/backends/nvidia/zero_flaggems_ops.h"
+#include "runtime/functions.h"
 #endif
 
 #include "index_bounds.h"
@@ -1551,7 +1555,7 @@ at::Tensor DeviceAddScalar(const at::Tensor& self, const at::Scalar& other, cons
 
 at::Tensor& DeviceAddInplaceTensor(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
   if (::flagos::nvidia::TryAddInplace(self, other, alpha)) return self;
-  return at::native::flagos::add_inplace_tensor_dispatcher(self, other, alpha);
+  return ::flagos::nvidia::AddInplaceTensorNvidia(self, other, alpha);
 }
 
 at::Tensor DeviceZeros(
@@ -1560,12 +1564,12 @@ at::Tensor DeviceZeros(
     ::std::optional<at::Layout> layout,
     ::std::optional<at::Device> device,
     ::std::optional<bool> pin_memory) {
-  auto options = c10::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory);
-  if (options.device().is_privateuseone() && options.layout() == at::kStrided) {
-    auto out = at::empty(size, options);
-    if (::flagos::nvidia::TryZeroInplace(out)) return out;
-  }
-  return at::native::flagos::zeros_dispatcher(size, dtype, layout, device, pin_memory);
+  auto dt = dtype.value_or(c10::typeMetaToScalarType(at::get_default_dtype()));
+  auto dev = device.value_or(c10::Device(c10::DeviceType::PrivateUse1, c10::flagos::CurrentDevice()));
+  auto options = c10::TensorOptions().dtype(dt).layout(layout.value_or(at::kStrided)).device(dev).pinned_memory(pin_memory);
+  auto out = at::empty(size, options);
+  if (out.device().is_privateuseone() && ::flagos::nvidia::TryZeroInplace(out)) return out;
+  return out.zero_();
 }
 
 at::Tensor DeviceZerosLike(
@@ -1575,12 +1579,11 @@ at::Tensor DeviceZerosLike(
     ::std::optional<at::Device> device,
     ::std::optional<bool> pin_memory,
     ::std::optional<at::MemoryFormat> memory_format) {
-  auto options = self.options().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory);
-  if (options.device().is_privateuseone() && options.layout() == at::kStrided) {
-    auto out = at::empty_like(self, options, memory_format);
-    if (::flagos::nvidia::TryZeroInplace(out)) return out;
-  }
-  return at::native::flagos::zeros_like_dispatcher(self, dtype, layout, device, pin_memory, memory_format);
+  auto options = self.options().merge_in(
+      c10::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory));
+  auto out = at::empty_like(self, options, memory_format);
+  if (out.device().is_privateuseone() && ::flagos::nvidia::TryZeroInplace(out)) return out;
+  return out.zero_();
 }
 
 
@@ -1778,7 +1781,51 @@ at::Tensor DeviceMulTensor(const at::Tensor& self, const at::Tensor& other) {
   }
   if (auto r = ::flagos::nvidia::TryFastMul(self, other); r.defined()) return r;
   if (auto r = ::flagos::nvidia::TryMultiply(self, other); r.defined()) return r;
-  return at::native::flagos::mul_tensor_dispatcher(self, other);
+  return ::flagos::nvidia::MulTensorGeneralNvidia(self, other);
+}
+
+at::Tensor DeviceMm(const at::Tensor& self, const at::Tensor& mat2) {
+  if (auto r = ::flagos::nvidia::TryMatrixProduct(self, mat2); r.defined()) return r;
+  return at::native::flagos::mm_dispatcher(self, mat2);
+}
+
+at::Tensor& DeviceMmOut(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
+  if (auto r = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); r.defined()) return out;
+  return at::native::flagos::mm_out_dispatcher(self, mat2, out);
+}
+
+at::Tensor DeviceAddmm(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::Scalar& beta, const at::Scalar& alpha) {
+  if (!beta.isComplex() && !alpha.isComplex()) {
+    if (auto r = ::flagos::nvidia::TryMatrixProduct(
+            mat1, mat2, nullptr, &self, beta.toFloat(), alpha.toFloat()); r.defined()) {
+      return r;
+    }
+  }
+  return at::native::flagos::addmm_dispatcher(self, mat1, mat2, beta, alpha);
+}
+
+at::Tensor& DeviceAddmmOut(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const at::Scalar& beta, const at::Scalar& alpha, at::Tensor& out) {
+  if (!beta.isComplex() && !alpha.isComplex()) {
+    if (auto r = ::flagos::nvidia::TryMatrixProduct(
+            mat1, mat2, &out, &self, beta.toFloat(), alpha.toFloat()); r.defined()) {
+      return out;
+    }
+  }
+  return at::native::flagos::addmm_out_dispatcher(self, mat1, mat2, beta, alpha, out);
+}
+
+at::Tensor DeviceBmm(const at::Tensor& self, const at::Tensor& mat2) {
+  if (auto r = ::flagos::nvidia::TryMatrixProduct(self, mat2); r.defined()) return r;
+  return at::native::flagos::bmm_dispatcher(self, mat2);
+}
+
+at::Tensor& DeviceBmmOut(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out) {
+  if (auto r = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); r.defined()) return out;
+  return at::native::flagos::bmm_out_dispatcher(self, mat2, out);
 }
 
 at::Tensor DeviceAddTensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
@@ -2085,6 +2132,120 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
            }
            return at::mse_loss_backward(grad_output.cpu(), self.cpu(), target.cpu(), reduction).to(self.device());
          });
+
+  // ---- Zero-FlagGems 100% Native NVIDIA CUDA/cuBLAS/cuRAND Registrations ----
+  m.impl("slice.Tensor", at::native::flagos::slice_tensor);
+  m.impl("mm", DeviceMm);
+  m.impl("mm.out", DeviceMmOut);
+  m.impl("addmm", DeviceAddmm);
+  m.impl("addmm.out", DeviceAddmmOut);
+  m.impl("bmm", DeviceBmm);
+  m.impl("bmm.out", DeviceBmmOut);
+
+  // Factories & fill
+  m.impl("arange", ::flagos::nvidia::ArangeNvidia);
+  m.impl("arange.start", ::flagos::nvidia::ArangeStartNvidia);
+  m.impl("arange.start_step", ::flagos::nvidia::ArangeStartStepNvidia);
+  m.impl("linspace", ::flagos::nvidia::LinspaceNvidia);
+  m.impl("full", ::flagos::nvidia::FullNvidia);
+  m.impl("full_like", ::flagos::nvidia::FullLikeNvidia);
+  m.impl("ones", ::flagos::nvidia::OnesNvidia);
+  m.impl("ones_like", ::flagos::nvidia::OnesLikeNvidia);
+  m.impl("new_ones", ::flagos::nvidia::NewOnesNvidia);
+  m.impl("scalar_tensor", ::flagos::nvidia::ScalarTensorNvidia);
+  m.impl("fill_.Scalar", ::flagos::nvidia::FillInplaceScalarNvidia);
+
+  // Pointwise, inplace, activations & loss
+  m.impl("mul.out", ::flagos::nvidia::MulOutNvidia);
+  m.impl("sub_.Tensor", ::flagos::nvidia::SubInplaceTensorNvidia);
+  m.impl("div_.Tensor", ::flagos::nvidia::DivInplaceTensorNvidia);
+  m.impl("mul_.Tensor", ::flagos::nvidia::MulInplaceTensorNvidia);
+  m.impl("floor_divide", ::flagos::nvidia::FloorDivideNvidia);
+  m.impl("floor_divide.Scalar", ::flagos::nvidia::FloorDivideScalarNvidia);
+  m.impl("gelu", ::flagos::nvidia::GeluNvidia);
+  m.impl("gelu_backward", ::flagos::nvidia::GeluBackwardNvidia);
+  m.impl("sigmoid_backward", ::flagos::nvidia::SigmoidBackwardNvidia);
+  m.impl("softplus", ::flagos::nvidia::SoftplusNvidia);
+  m.impl("softplus_backward", ::flagos::nvidia::SoftplusBackwardNvidia);
+  m.impl("log_sigmoid_forward", ::flagos::nvidia::LogSigmoidForwardNvidia);
+  m.impl("log_sigmoid_backward", ::flagos::nvidia::LogSigmoidBackwardNvidia);
+  m.impl("clamp", ::flagos::nvidia::ClampNvidia);
+  m.impl("clamp_min", ::flagos::nvidia::ClampMinNvidia);
+  m.impl("clamp_max", ::flagos::nvidia::ClampMaxNvidia);
+  m.impl("clamp_", ::flagos::nvidia::ClampInplaceNvidia);
+  m.impl("clamp.Tensor", ::flagos::nvidia::ClampTensorNvidia);
+  m.impl("clamp_.Tensor", ::flagos::nvidia::ClampInplaceTensorNvidia);
+  m.impl("cos", ::flagos::nvidia::CosNvidia);
+  m.impl("sin", ::flagos::nvidia::SinNvidia);
+  m.impl("reciprocal", ::flagos::nvidia::ReciprocalNvidia);
+  m.impl("bitwise_not", ::flagos::nvidia::BitwiseNotNvidia);
+  m.impl("masked_fill.Scalar", ::flagos::nvidia::MaskedFillScalarNvidia);
+  m.impl("mse_loss", ::flagos::nvidia::MseLossNvidia);
+
+  // Softmax & reductions
+  m.impl("_softmax", ::flagos::nvidia::SoftmaxNvidia);
+  m.impl("_softmax_backward_data", ::flagos::nvidia::SoftmaxBackwardDataNvidia);
+  m.impl("_log_softmax", ::flagos::nvidia::LogSoftmaxNvidia);
+  m.impl("_log_softmax_backward_data", ::flagos::nvidia::LogSoftmaxBackwardDataNvidia);
+  m.impl("max", ::flagos::nvidia::MaxAllNvidia);
+  m.impl("min", ::flagos::nvidia::MinAllNvidia);
+  m.impl("amax", ::flagos::nvidia::AmaxNvidia);
+  m.impl("amin", ::flagos::nvidia::AminNvidia);
+  m.impl("any", ::flagos::nvidia::AnyAllNvidia);
+  m.impl("any.dim", ::flagos::nvidia::AnyDimNvidia);
+  m.impl("_is_all_true", ::flagos::nvidia::IsAllTrueNvidia);
+  m.impl("linalg_vector_norm", ::flagos::nvidia::LinalgVectorNormNvidia);
+
+  // Indexing, scan, padding & scatter
+  m.impl("cumsum", ::flagos::nvidia::CumsumNvidia);
+  m.impl("nonzero", ::flagos::nvidia::NonzeroNvidia);
+  m.impl("embedding", ::flagos::nvidia::EmbeddingNvidia);
+  m.impl("embedding_dense_backward", ::flagos::nvidia::EmbeddingDenseBackwardNvidia);
+  m.impl("repeat_interleave.Tensor", ::flagos::nvidia::RepeatInterleaveTensorNvidia);
+  m.impl("constant_pad_nd", ::flagos::nvidia::ConstantPadNdNvidia);
+  m.impl("masked_select", ::flagos::nvidia::MaskedSelectNvidia);
+  m.impl("masked_scatter", ::flagos::nvidia::MaskedScatterNvidia);
+  m.impl("masked_scatter_", ::flagos::nvidia::MaskedScatterInplaceNvidia);
+  m.impl("scatter_add_", ::flagos::nvidia::ScatterAddInplaceNvidia);
+
+  // cuRAND RNG (all backed by the single C++ flagos generator)
+  m.impl("uniform_", at::native::flagos::UniformInplaceNvidia);
+  m.impl("normal_", at::native::flagos::NormalInplaceNvidia);
+  m.impl("rand", at::native::flagos::RandNvidia);
+  m.impl("rand.generator", at::native::flagos::RandGeneratorNvidia);
+  m.impl("randn", at::native::flagos::RandnNvidia);
+  m.impl("randn.generator", at::native::flagos::RandnGeneratorNvidia);
+  m.impl("rand_like", at::native::flagos::RandLikeNvidia);
+  m.impl("randn_like", at::native::flagos::RandnLikeNvidia);
+
+  // Extra FP32 / --disable-fla / common pointwise & matrix ops
+  m.impl("isnan", ::flagos::nvidia::IsNaNNvidia);
+  m.impl("isinf", ::flagos::nvidia::IsInfNvidia);
+  m.impl("isposinf", ::flagos::nvidia::IsPosInfNvidia);
+  m.impl("isneginf", ::flagos::nvidia::IsNegInfNvidia);
+  m.impl("abs", ::flagos::nvidia::AbsNvidia);
+  m.impl("log", ::flagos::nvidia::LogNvidia);
+  m.impl("tanh", ::flagos::nvidia::TanhNvidia);
+  m.impl("tanh_backward", ::flagos::nvidia::TanhBackwardNvidia);
+  m.impl("threshold_backward", ::flagos::nvidia::ThresholdBackwardNvidia);
+  m.impl("logical_not", ::flagos::nvidia::LogicalNotNvidia);
+  m.impl("logical_and", ::flagos::nvidia::LogicalAndNvidia);
+  m.impl("logical_or", ::flagos::nvidia::LogicalOrNvidia);
+  m.impl("tril", ::flagos::nvidia::TrilNvidia);
+  m.impl("triu", ::flagos::nvidia::TriuNvidia);
+  m.impl("pow.Tensor_Tensor", ::flagos::nvidia::PowTensorTensorNvidia);
+  m.impl("div.Tensor_mode", ::flagos::nvidia::DivTensorModeNvidia);
+  m.impl("clamp_min_", ::flagos::nvidia::ClampMinInplaceNvidia);
+  m.impl("clamp_max_", ::flagos::nvidia::ClampMaxInplaceNvidia);
+  m.impl("exp_", ::flagos::nvidia::ExpInplaceNvidia);
+  m.impl("sqrt_", ::flagos::nvidia::SqrtInplaceNvidia);
+  m.impl("rsqrt_", ::flagos::nvidia::RsqrtInplaceNvidia);
+  m.impl("all.dim", ::flagos::nvidia::AllDimNvidia);
+  m.impl("where.self_out", ::flagos::nvidia::WhereSelfOutNvidia);
+  m.impl("eye", ::flagos::nvidia::EyeNvidia);
+  m.impl("eye.m", ::flagos::nvidia::EyeMNvidia);
+  m.impl("flip", ::flagos::nvidia::FlipNvidia);
+  m.impl("scatter_reduce.two", ::flagos::nvidia::ScatterReduceTwoNvidia);
 #endif
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)

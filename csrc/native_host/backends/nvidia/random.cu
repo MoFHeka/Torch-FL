@@ -30,6 +30,8 @@
 
 #include "aten/generated/ops.h"
 #include "runtime/generator.h"
+#include "random.h"
+#include <ATen/ops/empty_like.h>
 
 namespace at::native::flagos {
 namespace {
@@ -601,6 +603,165 @@ at::Tensor& RandpermOutNvidia(int64_t n, std::optional<at::Generator> generator,
   return out;
 }
 
+
+template <typename Scalar>
+__global__ void SampleUniformRangeKernel(
+    Scalar* __restrict__ output, int64_t count, uint64_t seed, double from, double to) {
+  using Math = std::conditional_t<std::is_same_v<Scalar, double>, double, float>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  const Math lo = static_cast<Math>(from);
+  const Math hi = static_cast<Math>(to);
+  const Math span = hi - lo;
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, lane, 0, &state);
+  for (int64_t i = lane; i < count; i += stride) {
+    // curand_uniform returns (0, 1]; 1 - u maps cleanly to [0, 1).
+    Math u;
+    if constexpr (std::is_same_v<Math, double>) {
+      u = 1.0 - curand_uniform_double(&state);
+    } else {
+      u = 1.0f - curand_uniform(&state);
+    }
+    Math v = lo + u * span;
+    if (lo < hi && v >= hi) {
+      v = lo;
+    }
+    output[i] = static_cast<Scalar>(v);
+  }
+}
+
+template <typename Scalar>
+__global__ void SampleNormalRangeKernel(
+    Scalar* __restrict__ output, int64_t count, uint64_t seed, double mean, double std) {
+  using Math = std::conditional_t<std::is_same_v<Scalar, double>, double, float>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  const Math m = static_cast<Math>(mean);
+  const Math s = static_cast<Math>(std);
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, lane, 0, &state);
+  for (int64_t i = lane; i < count; i += stride) {
+    Math z = StandardNormal<Math>(state);
+    output[i] = static_cast<Scalar>(m + s * z);
+  }
+}
+
+c10::TensorOptions ResolveRngOptions(
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory) {
+  auto dt = dtype.value_or(c10::typeMetaToScalarType(at::get_default_dtype()));
+  auto dev = device.value_or(c10::Device(c10::DeviceType::PrivateUse1, c10::flagos::CurrentDevice()));
+  return c10::TensorOptions()
+      .dtype(dt)
+      .layout(layout.value_or(at::kStrided))
+      .device(dev)
+      .pinned_memory(pin_memory);
+}
+
+}  // namespace
+
+at::Tensor& UniformInplaceNvidia(
+    at::Tensor& self, double from, double to,
+    ::std::optional<at::Generator> generator) {
+  TORCH_CHECK(from <= to, "uniform_ expects to return a [from, to) range, but found from=", from, " > to=", to);
+  const int64_t count = self.numel();
+  if (count == 0) return self;
+  const c10::DeviceGuard guard(self.device());
+  const auto device = self.device().index();
+  const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+  auto storage = self.is_non_overlapping_and_dense()
+      ? self : at::empty(self.sizes(), self.options());
+  const auto seed = c10::flagos::ReserveSeed(generator, device);
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, storage.scalar_type(), "flagos_nvidia_uniform_", [&] {
+        SampleUniformRangeKernel<scalar_t><<<BlocksFor(count), kThreads, 0, stream>>>(
+            storage.mutable_data_ptr<scalar_t>(), count, seed, from, to);
+      });
+  CheckCuda(cudaGetLastError(), "NVIDIA uniform_");
+  if (!storage.is_same(self)) self.copy_(storage);
+  return self;
+}
+
+at::Tensor& NormalInplaceNvidia(
+    at::Tensor& self, double mean, double std,
+    ::std::optional<at::Generator> generator) {
+  TORCH_CHECK(std >= 0.0, "normal_ expects std >= 0.0, but found std=", std);
+  const int64_t count = self.numel();
+  if (count == 0) return self;
+  if (std == 0.0) {
+    return self.fill_(mean);
+  }
+  const c10::DeviceGuard guard(self.device());
+  const auto device = self.device().index();
+  const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+  auto storage = self.is_non_overlapping_and_dense()
+      ? self : at::empty(self.sizes(), self.options());
+  const auto seed = c10::flagos::ReserveSeed(generator, device);
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kHalf, at::kBFloat16, storage.scalar_type(), "flagos_nvidia_normal_", [&] {
+        SampleNormalRangeKernel<scalar_t><<<BlocksFor(count), kThreads, 0, stream>>>(
+            storage.mutable_data_ptr<scalar_t>(), count, seed, mean, std);
+      });
+  CheckCuda(cudaGetLastError(), "NVIDIA normal_");
+  if (!storage.is_same(self)) self.copy_(storage);
+  return self;
+}
+
+at::Tensor RandGeneratorNvidia(
+    at::IntArrayRef size, ::std::optional<at::Generator> generator,
+    ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  auto out = at::empty(size, ResolveRngOptions(dtype, layout, device, pin_memory));
+  return UniformInplaceNvidia(out, 0.0, 1.0, generator);
+}
+
+at::Tensor RandNvidia(
+    at::IntArrayRef size, ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout, ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory) {
+  return RandGeneratorNvidia(size, std::nullopt, dtype, layout, device, pin_memory);
+}
+
+at::Tensor RandnGeneratorNvidia(
+    at::IntArrayRef size, ::std::optional<at::Generator> generator,
+    ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  auto out = at::empty(size, ResolveRngOptions(dtype, layout, device, pin_memory));
+  return NormalInplaceNvidia(out, 0.0, 1.0, generator);
+}
+
+at::Tensor RandnNvidia(
+    at::IntArrayRef size, ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout, ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory) {
+  return RandnGeneratorNvidia(size, std::nullopt, dtype, layout, device, pin_memory);
+}
+
+at::Tensor RandLikeNvidia(
+    const at::Tensor& self, ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout, ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+  auto opts = self.options().merge_in(
+      c10::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory));
+  auto out = at::empty_like(self, opts, memory_format);
+  return UniformInplaceNvidia(out, 0.0, 1.0, std::nullopt);
+}
+
+at::Tensor RandnLikeNvidia(
+    const at::Tensor& self, ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout, ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+  auto opts = self.options().merge_in(
+      c10::TensorOptions().dtype(dtype).layout(layout).device(device).pinned_memory(pin_memory));
+  auto out = at::empty_like(self, opts, memory_format);
+  return NormalInplaceNvidia(out, 0.0, 1.0, std::nullopt);
+}
+
+namespace {
+
 }  // namespace
 
 REGISTER_IMPL_TO_DISPATCHER(BinomialFn, binomial_dispatcher, Backend::kNvidia, BinomialNvidia)
@@ -649,5 +810,18 @@ REGISTER_IMPL_TO_DISPATCHER(NormalFloatTensorOutFn, normal_float_tensor_out_disp
                             Backend::kNvidia, NormalFloatTensorOutNvidia)
 REGISTER_IMPL_TO_DISPATCHER(NormalTensorTensorOutFn, normal_tensor_tensor_out_dispatcher,
                             Backend::kNvidia, NormalTensorTensorOutNvidia)
+
+REGISTER_IMPL_TO_DISPATCHER(UniformInplaceFn, uniform_inplace_dispatcher,
+                            Backend::kNvidia, UniformInplaceNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalInplaceFn, normal_inplace_dispatcher,
+                            Backend::kNvidia, NormalInplaceNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandFn, rand_dispatcher, Backend::kNvidia, RandNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandGeneratorFn, rand_generator_dispatcher,
+                            Backend::kNvidia, RandGeneratorNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandnFn, randn_dispatcher, Backend::kNvidia, RandnNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandnGeneratorFn, randn_generator_dispatcher,
+                            Backend::kNvidia, RandnGeneratorNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandLikeFn, rand_like_dispatcher, Backend::kNvidia, RandLikeNvidia)
+REGISTER_IMPL_TO_DISPATCHER(RandnLikeFn, randn_like_dispatcher, Backend::kNvidia, RandnLikeNvidia)
 
 }  // namespace at::native::flagos

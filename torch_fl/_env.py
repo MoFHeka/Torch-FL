@@ -455,6 +455,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "the wheel's code runs",
     ),
     # --- Runtime diagnostics ---------------------------------------------
+    "FLAGOS_FORBID_FLAGGEMS": (
+        SCOPE_RUNTIME,
+        "0",
+        "Set to 1 to hard-fail if any op attempts to invoke FlagGems (Python, Triton, or Native-Host)",
+    ),
     "FLAGOS_LOG": (
         SCOPE_RUNTIME,
         "No default (all off)",

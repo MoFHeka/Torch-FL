@@ -43,8 +43,9 @@ def _activate():
     from .load import Hosts
 
     get_backend(_build_config.ACCELERATOR).initialize_runtime()
-    _hosts = Hosts(Path(__file__).parent / "_generated")
-    _hosts.activate()
+    if os.environ.get("FLAGOS_FORBID_FLAGGEMS") != "1":
+        _hosts = Hosts(Path(__file__).parent / "_generated")
+        _hosts.activate()
     from . import vendor
 
     vendor.activate()

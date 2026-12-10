@@ -667,10 +667,7 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
                  bias->scalar_type() != dtype || bias->device() != left.device() ||
                  bias->layout() != at::kStrided || bias->is_neg() || bias->has_names() ||
                  !at::is_expandable_to(bias->sizes(), shape))) return {};
-  const bool require_fusion = bias && dtype == at::kFloat &&
-      left.size(0) > 1 && left.size(1) > 1 && right.size(1) > 1;
-  if (require_fusion && (beta != 1 || bias->dim() != 1 || !bias->is_contiguous() ||
-                         bias->size(0) != right.size(1))) return {};
+  // Prefer cuBLASLt bias fusion when applicable; otherwise fall through to cuBLAS GEMM.
   at::Tensor result;
   if (out) {
     if (out->device() != left.device() || out->scalar_type() != dtype ||
@@ -684,9 +681,7 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
   }
   if (result.numel() == 0) return result;
   if (bias && beta == 1 && FusedMatrixBias(left, right, *bias, result, alpha)) return result;
-  // Keep the existing FlagGems route for FP32 bias layouts or shapes that
-  // the cuBLASLt epilogue cannot serve.
-  if (require_fusion) return {};
+  // Fall through to cuBLAS GEMM with explicit bias copy.
   if (bias && beta != 0) result.copy_(bias->expand(shape));
   if (left.size(-1) == 0) return beta == 0 ? result.zero_() : result.mul_(beta);
   MatrixProduct(left, right, result, beta, alpha);

@@ -49,6 +49,19 @@ void NotePythonOpCall() {
   python_op_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
+void CheckFlagGemsAllowed(const char* op_name) {
+  static const bool forbid = []() {
+    const char* env = std::getenv("FLAGOS_FORBID_FLAGGEMS");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  if (forbid) {
+    TORCH_CHECK(false,
+                "FLAGOS_FORBID_FLAGGEMS=1: FlagGems op '",
+                (op_name ? op_name : "<unknown>"),
+                "' is forbidden in Zero-FlagGems mode.");
+  }
+}
+
 namespace {
 
 struct PythonOpCache {
@@ -667,6 +680,7 @@ at::Tensor CallPythonOp_GenericKw(const char* func_name,
 }
 
 at::Tensor CallPythonOp_Generic(const char* func_name, const std::vector<c10::IValue>& args) {
+  CheckFlagGemsAllowed(func_name);
   std::vector<at::Tensor> native;
   if (TrySourceHost(func_name, args, {}, 1, native)) return native[0];
   if (TryHostProgram(func_name, args, {}, 1, native)) return native[0];
@@ -719,6 +733,7 @@ at::Tensor CallPythonOp_GenericKw(const char* func_name,
                                   const std::vector<c10::IValue>& args,
                                   const std::vector<PyKwarg>& kwargs,
                                   bool python_dtype_for_fp8) {
+  CheckFlagGemsAllowed(func_name);
   std::vector<at::Tensor> native;
   if (TrySourceHost(func_name, args, kwargs, 1, native)) return native[0];
   if (TryHostProgram(func_name, args, kwargs, 1, native)) return native[0];
@@ -740,6 +755,7 @@ at::Tensor CallPythonOp_Factory(const char* func_name,
                                 const std::vector<c10::IValue>& args,
                                 std::optional<at::ScalarType> dtype,
                                 std::optional<at::Device> device) {
+  CheckFlagGemsAllowed(func_name);
   const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
@@ -772,6 +788,7 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
                                     const std::vector<c10::IValue>& args,
                                     std::optional<at::ScalarType> dtype,
                                     std::optional<at::Device> device) {
+  CheckFlagGemsAllowed(func_name);
   const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
@@ -811,6 +828,7 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
 
 at::Tensor CallPythonOp_RandomInplace(const char* func_name,
                                       const std::vector<c10::IValue>& args) {
+  CheckFlagGemsAllowed(func_name);
   const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
@@ -829,6 +847,7 @@ at::Tensor CallPythonOp_RandomInplace(const char* func_name,
 std::vector<at::Tensor> CallPythonOp_GenericKwTuple(
     const char* func_name, const std::vector<c10::IValue>& args,
     const std::vector<PyKwarg>& kwargs, int64_t n, bool python_dtype_for_fp8) {
+  CheckFlagGemsAllowed(func_name);
   std::vector<at::Tensor> native;
   if (TrySourceHost(func_name, args, kwargs, n, native)) return native;
   if (TryHostProgram(func_name, args, kwargs, n, native)) return native;
@@ -858,6 +877,7 @@ std::vector<at::Tensor> CallPythonOp_GenericKwTuple(
 
 std::vector<at::Tensor> CallPythonOp_GenericTuple(
     const char* func_name, const std::vector<c10::IValue>& args, int64_t n) {
+  CheckFlagGemsAllowed(func_name);
   std::vector<at::Tensor> native;
   if (TrySourceHost(func_name, args, {}, n, native)) return native;
   if (TryHostProgram(func_name, args, {}, n, native)) return native;

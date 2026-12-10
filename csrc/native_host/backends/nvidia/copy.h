@@ -20,6 +20,8 @@ void TryForeachCopyInplace(at::TensorList self, at::TensorList src, bool non_blo
 
 bool TryZeroInplace(at::Tensor& self);
 
+bool TryFillScalar(at::Tensor& self, const c10::Scalar& value);
+
 at::Tensor TryBuildPaddedBias(const at::Tensor& mask_4d, at::ScalarType out_dtype, int64_t sq, int64_t sk, int64_t sq_pad, int64_t sk_pad);
 
 at::Tensor TryPadSeqDim(const at::Tensor& x, int64_t target_s);

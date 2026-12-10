@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "source_host.h"
+#include "python_op_caller.h"
 
 namespace at::native::flagos {
 
@@ -79,6 +80,7 @@ class TypedSourceSlot {
   }
   template <class R, class F, class... A>
   R Call(F&& fallback, const A&... args) const {
+    CheckFlagGemsAllowed(op);
     const auto target = address.load(std::memory_order_acquire);
     if (target && CanRun()) {
       TypedSourceGuard guard;

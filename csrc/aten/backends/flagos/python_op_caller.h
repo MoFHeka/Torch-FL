@@ -24,6 +24,9 @@ uint64_t PythonOpCallsStarted();
 // Called by every caller below and by the generated kernels.
 void NotePythonOpCall();
 
+// Throws if FLAGOS_FORBID_FLAGGEMS=1 is set in the environment.
+void CheckFlagGemsAllowed(const char* op_name);
+
 
 // Call a FlagGems Python op by function name.
 // All variants acquire the GIL internally and look up the function

@@ -33,6 +33,8 @@ def routes_to_flaggems() -> bool:
     flag_gems to fail its own backend discovery on the very ops the conf routes
     to it. Read the conf instead, which is the thing that actually decides.
     """
+    if _env.flag("FLAGOS_FORBID_FLAGGEMS"):
+        return False
     from ... import backend_config_path
 
     conf = backend_config_path()
