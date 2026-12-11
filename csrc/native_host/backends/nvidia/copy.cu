@@ -23,9 +23,56 @@ namespace {
 
 constexpr int kCopyMaxDims = 16;
 
+struct FastDivmod32 {
+  uint32_t divisor;
+  uint32_t multiplier;
+  uint32_t shift;
+
+  __host__ static FastDivmod32 Make(uint32_t d) {
+    FastDivmod32 fd{d, 0u, 0u};
+    if (d <= 1u) {
+      fd.divisor = 1u;
+      return fd;
+    }
+    uint32_t l = 0u;
+    while ((1ULL << l) < static_cast<uint64_t>(d)) ++l;
+    if ((1ULL << l) == static_cast<uint64_t>(d)) {
+      fd.multiplier = 0u;
+      fd.shift = l;
+    } else {
+      uint64_t m = ((1ULL << 32) * ((1ULL << l) - d)) / d + 1ULL;
+      fd.multiplier = static_cast<uint32_t>(m);
+      fd.shift = l - 1u;
+    }
+    return fd;
+  }
+
+  __device__ __forceinline__ uint32_t DivMod(uint32_t n, uint32_t& rem) const {
+    if (divisor == 1u) {
+      rem = 0u;
+      return n;
+    }
+    if (multiplier == 0u) {
+      rem = n & (divisor - 1u);
+      return n >> shift;
+    }
+    uint32_t t = __umulhi(multiplier, n);
+    uint32_t q = (t + ((n - t) >> 1)) >> shift;
+    rem = n - q * divisor;
+    return q;
+  }
+};
+
 struct StridedCopyDesc {
   int ndim;
   int64_t sizes[kCopyMaxDims];
+  int64_t src_strides[kCopyMaxDims];
+  int64_t dst_strides[kCopyMaxDims];
+};
+
+struct FastNDDesc {
+  int ndim;
+  FastDivmod32 div[kCopyMaxDims];
   int64_t src_strides[kCopyMaxDims];
   int64_t dst_strides[kCopyMaxDims];
 };
@@ -94,6 +141,91 @@ __global__ void StridedCopyKernel(
   }
 }
 
+template <typename SrcT, typename DstT>
+__global__ void StridedCopyFast32Kernel(
+    const SrcT* __restrict__ src, DstT* __restrict__ dst, uint32_t n, FastNDDesc desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+    uint32_t rem = i;
+    int64_t src_off = 0;
+    int64_t dst_off = 0;
+    for (int d = desc.ndim - 1; d >= 0; --d) {
+      uint32_t coord;
+      rem = desc.div[d].DivMod(rem, coord);
+      src_off += static_cast<int64_t>(coord) * desc.src_strides[d];
+      dst_off += static_cast<int64_t>(coord) * desc.dst_strides[d];
+    }
+    dst[dst_off] = CastElem<DstT, SrcT>(src[src_off]);
+  }
+}
+
+// Generalized batched 32x32 shared-memory tiled transpose for any pair of dims (ds, dd)
+// where src_strides[ds] == 1 and dst_strides[dd] == 1 (supports arbitrary outer dims,
+// broadcast src outer dims, and same-dtype or mixed-dtype cast).
+template <typename SrcT, typename DstT>
+__global__ void TiledTransposeNDKernel(
+    const SrcT* __restrict__ src,
+    DstT* __restrict__ dst,
+    int64_t M,
+    int64_t N,
+    int64_t src_n_stride,
+    int64_t dst_m_stride,
+    int64_t outer_total,
+    FastNDDesc outer_desc) {
+  constexpr int kTile = 32;
+  constexpr int kBlockRows = 8;
+  __shared__ SrcT smem[kTile][kTile + 1];
+
+  const int64_t m_tile = static_cast<int64_t>(blockIdx.x) * kTile;
+  const int64_t n_tile = static_cast<int64_t>(blockIdx.y) * kTile;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+
+  for (int64_t o = static_cast<int64_t>(blockIdx.z); o < outer_total; o += gridDim.z) {
+    int64_t base_src = 0;
+    int64_t base_dst = 0;
+    if (outer_desc.ndim > 0) {
+      uint32_t rem = static_cast<uint32_t>(o);
+      for (int d = outer_desc.ndim - 1; d >= 0; --d) {
+        uint32_t coord;
+        rem = outer_desc.div[d].DivMod(rem, coord);
+        base_src += static_cast<int64_t>(coord) * outer_desc.src_strides[d];
+        base_dst += static_cast<int64_t>(coord) * outer_desc.dst_strides[d];
+      }
+    }
+
+    // Coalesced load along M (src_stride == 1)
+    const int64_t m_in = m_tile + tx;
+    if (m_in < M) {
+      const SrcT* __restrict__ src_base_ptr = src + base_src + m_in;
+      #pragma unroll
+      for (int k = 0; k < kTile; k += kBlockRows) {
+        const int64_t n_in = n_tile + ty + k;
+        if (n_in < N) {
+          smem[ty + k][tx] = src_base_ptr[n_in * src_n_stride];
+        }
+      }
+    }
+    __syncthreads();
+
+    // Coalesced store along N (dst_stride == 1)
+    const int64_t n_out = n_tile + tx;
+    if (n_out < N) {
+      DstT* __restrict__ dst_base_ptr = dst + base_dst + n_out;
+      #pragma unroll
+      for (int k = 0; k < kTile; k += kBlockRows) {
+        const int64_t m_out = m_tile + ty + k;
+        if (m_out < M) {
+          dst_base_ptr[m_out * dst_m_stride] = CastElem<DstT, SrcT>(smem[tx][ty + k]);
+        }
+      }
+    }
+    if (o + gridDim.z < outer_total) {
+      __syncthreads();
+    }
+  }
+}
+
 __global__ void FlatCastBF16ToF32Vec4Kernel(
     const uint2* __restrict__ src, float4* __restrict__ dst, int64_t n_vec) {
   const int64_t step = int64_t(blockDim.x) * gridDim.x;
@@ -120,6 +252,19 @@ __global__ void FlatCastF32ToBF16Vec4Kernel(
 }
 
 template <typename VecT>
+__global__ void Copy2DRowVecFastKernel(
+    const VecT* __restrict__ src, VecT* __restrict__ dst,
+    uint32_t total, FastDivmod32 cols_div, int64_t src_row_stride_vec, int64_t dst_row_stride_vec) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+    uint32_t c;
+    const uint32_t r = cols_div.DivMod(i, c);
+    dst[static_cast<int64_t>(r) * dst_row_stride_vec + c] =
+        src[static_cast<int64_t>(r) * src_row_stride_vec + c];
+  }
+}
+
+template <typename VecT>
 __global__ void Copy2DRowVecKernel(
     const VecT* __restrict__ src, VecT* __restrict__ dst,
     int64_t rows, int64_t cols_vec, int64_t src_row_stride_vec, int64_t dst_row_stride_vec) {
@@ -129,6 +274,50 @@ __global__ void Copy2DRowVecKernel(
     const int64_t r = i / cols_vec;
     const int64_t c = i - r * cols_vec;
     dst[r * dst_row_stride_vec + c] = src[r * src_row_stride_vec + c];
+  }
+}
+
+// Fast ND row-vectorized copy with pre-divided strides and FastDivmod32 (zero 64-bit div!)
+template <typename VecT>
+__global__ void CopyNDRowVecFast32Kernel(
+    const VecT* __restrict__ src, VecT* __restrict__ dst,
+    uint32_t total_vecs, FastDivmod32 cols_div, FastNDDesc outer_desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t src_off = 0;
+    int64_t dst_off = 0;
+    for (int d = outer_desc.ndim - 1; d >= 0; --d) {
+      uint32_t coord;
+      rem = outer_desc.div[d].DivMod(rem, coord);
+      src_off += static_cast<int64_t>(coord) * outer_desc.src_strides[d];
+      dst_off += static_cast<int64_t>(coord) * outer_desc.dst_strides[d];
+    }
+    dst[dst_off + c] = src[src_off + c];
+  }
+}
+
+// Row-per-block ND copy when cols_vec is large: computes outer coords ONCE per block!
+template <typename VecT>
+__global__ void CopyNDRowBlockFast32Kernel(
+    const VecT* __restrict__ src, VecT* __restrict__ dst,
+    uint32_t total_rows, uint32_t cols_vec, FastNDDesc outer_desc) {
+  for (uint32_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+    uint32_t rem = row;
+    int64_t src_off = 0;
+    int64_t dst_off = 0;
+    for (int d = outer_desc.ndim - 1; d >= 0; --d) {
+      uint32_t coord;
+      rem = outer_desc.div[d].DivMod(rem, coord);
+      src_off += static_cast<int64_t>(coord) * outer_desc.src_strides[d];
+      dst_off += static_cast<int64_t>(coord) * outer_desc.dst_strides[d];
+    }
+    const VecT* __restrict__ srow = src + src_off;
+    VecT* __restrict__ drow = dst + dst_off;
+    for (uint32_t c = threadIdx.x; c < cols_vec; c += blockDim.x) {
+      drow[c] = srow[c];
+    }
   }
 }
 
@@ -153,6 +342,54 @@ __global__ void CopyNDRowVecKernel(
   }
 }
 
+// Vectorized non-contiguous row-contiguous BF16 <-> FP32 cast kernels
+__global__ void CopyNDRowCastBF16ToF32Vec4Kernel(
+    const uint2* __restrict__ src, float4* __restrict__ dst,
+    uint32_t total_vecs, FastDivmod32 cols_div, FastNDDesc outer_desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t src_off = 0;
+    int64_t dst_off = 0;
+    for (int d = outer_desc.ndim - 1; d >= 0; --d) {
+      uint32_t coord;
+      rem = outer_desc.div[d].DivMod(rem, coord);
+      src_off += static_cast<int64_t>(coord) * outer_desc.src_strides[d];
+      dst_off += static_cast<int64_t>(coord) * outer_desc.dst_strides[d];
+    }
+    const uint2 v = src[src_off + c];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    dst[dst_off + c] = make_float4(f0.x, f0.y, f1.x, f1.y);
+  }
+}
+
+__global__ void CopyNDRowCastF32ToBF16Vec4Kernel(
+    const float4* __restrict__ src, uint2* __restrict__ dst,
+    uint32_t total_vecs, FastDivmod32 cols_div, FastNDDesc outer_desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t src_off = 0;
+    int64_t dst_off = 0;
+    for (int d = outer_desc.ndim - 1; d >= 0; --d) {
+      uint32_t coord;
+      rem = outer_desc.div[d].DivMod(rem, coord);
+      src_off += static_cast<int64_t>(coord) * outer_desc.src_strides[d];
+      dst_off += static_cast<int64_t>(coord) * outer_desc.dst_strides[d];
+    }
+    const float4 f = src[src_off + c];
+    const __nv_bfloat162 p0 = __float22bfloat162_rn(make_float2(f.x, f.y));
+    const __nv_bfloat162 p1 = __float22bfloat162_rn(make_float2(f.z, f.w));
+    uint2 r;
+    r.x = *reinterpret_cast<const unsigned int*>(&p0);
+    r.y = *reinterpret_cast<const unsigned int*>(&p1);
+    dst[dst_off + c] = r;
+  }
+}
+
 __global__ void Cat2RowVec16Kernel(
     const uint4* __restrict__ s0,
     const uint4* __restrict__ s1,
@@ -166,6 +403,134 @@ __global__ void Cat2RowVec16Kernel(
     const int64_t c = i - r * w_vec;
     dst[i] = (c < w0_vec) ? s0[r * w0_vec + c] : s1[r * w1_vec + (c - w0_vec)];
   }
+}
+
+template <typename VecT>
+bool TryLaunchRowVecCopy(
+    const void* src_ptr, void* dst_ptr, int64_t n, int64_t elem_bytes,
+    const StridedCopyDesc& desc, cudaStream_t stream) {
+  constexpr int64_t vec_bytes = static_cast<int64_t>(sizeof(VecT));
+  if (vec_bytes % elem_bytes != 0) return false;
+  const int64_t vec_elems = vec_bytes / elem_bytes;
+  const int last = desc.ndim - 1;
+  const int64_t cols = desc.sizes[last];
+  if ((cols % vec_elems) != 0) return false;
+  if ((reinterpret_cast<uintptr_t>(src_ptr) & (vec_bytes - 1)) != 0 ||
+      (reinterpret_cast<uintptr_t>(dst_ptr) & (vec_bytes - 1)) != 0) {
+    return false;
+  }
+  for (int d = 0; d < last; ++d) {
+    if ((desc.src_strides[d] % vec_elems) != 0 || (desc.dst_strides[d] % vec_elems) != 0) {
+      return false;
+    }
+  }
+  constexpr int threads = 256;
+  const int64_t cols_vec = cols / vec_elems;
+  const int64_t total_vecs = n / vec_elems;
+  const int64_t total_rows = n / cols;
+  if (desc.ndim == 2) {
+    const int blocks = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+    if (total_vecs <= INT32_MAX && cols_vec <= INT32_MAX) {
+      Copy2DRowVecFastKernel<VecT><<<blocks, threads, 0, stream>>>(
+          static_cast<const VecT*>(src_ptr), static_cast<VecT*>(dst_ptr),
+          static_cast<uint32_t>(total_vecs),
+          FastDivmod32::Make(static_cast<uint32_t>(cols_vec)),
+          desc.src_strides[0] / vec_elems, desc.dst_strides[0] / vec_elems);
+    } else {
+      Copy2DRowVecKernel<VecT><<<blocks, threads, 0, stream>>>(
+          static_cast<const VecT*>(src_ptr), static_cast<VecT*>(dst_ptr),
+          desc.sizes[0], cols_vec,
+          desc.src_strides[0] / vec_elems, desc.dst_strides[0] / vec_elems);
+    }
+    return true;
+  }
+
+  // Build pre-divided outer FastNDDesc if fits in 32-bit
+  bool fits32 = (total_vecs <= INT32_MAX && cols_vec <= INT32_MAX && total_rows <= INT32_MAX);
+  for (int d = 0; d < last && fits32; ++d) {
+    if (desc.sizes[d] > INT32_MAX) fits32 = false;
+  }
+  if (fits32) {
+    FastNDDesc outer{};
+    outer.ndim = last;
+    for (int d = 0; d < last; ++d) {
+      outer.div[d] = FastDivmod32::Make(static_cast<uint32_t>(desc.sizes[d]));
+      outer.src_strides[d] = desc.src_strides[d] / vec_elems;
+      outer.dst_strides[d] = desc.dst_strides[d] / vec_elems;
+    }
+    if (cols_vec >= 64 && total_rows >= 128) {
+      const int blocks = static_cast<int>(std::min<int64_t>(total_rows, 65535));
+      CopyNDRowBlockFast32Kernel<VecT><<<blocks, threads, 0, stream>>>(
+          static_cast<const VecT*>(src_ptr), static_cast<VecT*>(dst_ptr),
+          static_cast<uint32_t>(total_rows), static_cast<uint32_t>(cols_vec), outer);
+    } else {
+      const int blocks = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+      CopyNDRowVecFast32Kernel<VecT><<<blocks, threads, 0, stream>>>(
+          static_cast<const VecT*>(src_ptr), static_cast<VecT*>(dst_ptr),
+          static_cast<uint32_t>(total_vecs),
+          FastDivmod32::Make(static_cast<uint32_t>(cols_vec)), outer);
+    }
+    return true;
+  }
+  const int blocks = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+  CopyNDRowVecKernel<VecT><<<blocks, threads, 0, stream>>>(
+      static_cast<const VecT*>(src_ptr), static_cast<VecT*>(dst_ptr),
+      total_vecs, cols_vec, vec_elems, desc);
+  return true;
+}
+
+template <typename SrcT, typename DstT>
+bool TryLaunchTiledTranspose(
+    const void* src_ptr, void* dst_ptr, const StridedCopyDesc& desc, cudaStream_t stream) {
+  if (desc.ndim < 2) return false;
+  // Find dim dd with dst_stride == 1 (prefer innermost) and dim ds != dd with src_stride == 1
+  int dd = -1;
+  for (int d = desc.ndim - 1; d >= 0; --d) {
+    if (desc.dst_strides[d] == 1) {
+      dd = d;
+      break;
+    }
+  }
+  if (dd < 0) return false;
+  int ds = -1;
+  int64_t best_m = 0;
+  for (int d = desc.ndim - 1; d >= 0; --d) {
+    if (d != dd && desc.src_strides[d] == 1 && desc.dst_strides[d] > 0 && desc.sizes[d] > best_m) {
+      ds = d;
+      best_m = desc.sizes[d];
+    }
+  }
+  if (ds < 0) return false;
+
+  const int64_t M = desc.sizes[ds];
+  const int64_t N = desc.sizes[dd];
+  if (M < 8 || N < 8 || M * N < 256) return false;
+  constexpr int kTile = 32;
+  const int64_t gx = (M + kTile - 1) / kTile;
+  const int64_t gy = (N + kTile - 1) / kTile;
+  if (gx > 65535 || gy > 65535) return false;
+
+  FastNDDesc outer{};
+  outer.ndim = 0;
+  int64_t outer_total = 1;
+  for (int d = 0; d < desc.ndim; ++d) {
+    if (d == ds || d == dd) continue;
+    if (desc.sizes[d] > INT32_MAX) return false;
+    if (outer_total > INT32_MAX / desc.sizes[d]) return false;
+    outer.div[outer.ndim] = FastDivmod32::Make(static_cast<uint32_t>(desc.sizes[d]));
+    outer.src_strides[outer.ndim] = desc.src_strides[d];
+    outer.dst_strides[outer.ndim] = desc.dst_strides[d];
+    outer_total *= desc.sizes[d];
+    ++outer.ndim;
+  }
+
+  const unsigned int gz = static_cast<unsigned int>(std::min<int64_t>(outer_total, 65535));
+  dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy), gz);
+  dim3 block(32, 8);
+  TiledTransposeNDKernel<SrcT, DstT><<<grid, block, 0, stream>>>(
+      static_cast<const SrcT*>(src_ptr), static_cast<DstT*>(dst_ptr),
+      M, N, desc.src_strides[dd], desc.dst_strides[ds], outer_total, outer);
+  return true;
 }
 
 template <typename SrcT, typename DstT>
@@ -199,49 +564,80 @@ void LaunchTypedCopy(
     FlatCastKernel<SrcT, DstT><<<blocks, threads, 0, stream>>>(
         static_cast<const SrcT*>(src_ptr), static_cast<DstT*>(dst_ptr), n);
   } else {
-    // Fast vectorized row-contiguous path for same-dtype copies (cat, narrow, slice, repeat_interleave, expand)
-    if constexpr (std::is_same_v<SrcT, DstT>) {
-      const int last = desc.ndim - 1;
-      if (last >= 1 && desc.src_strides[last] == 1 && desc.dst_strides[last] == 1) {
+    const int last = desc.ndim - 1;
+    // 1. Row-contiguous fast path (same-dtype: 16B/8B/4B/scalar; mixed-dtype: BF16 <-> FP32 Vec4)
+    if (last >= 1 && desc.src_strides[last] == 1 && desc.dst_strides[last] == 1) {
+      if constexpr (std::is_same_v<SrcT, DstT>) {
         constexpr int64_t elem_bytes = static_cast<int64_t>(sizeof(SrcT));
+        if (TryLaunchRowVecCopy<uint4>(src_ptr, dst_ptr, n, elem_bytes, desc, stream)) return;
+        if (TryLaunchRowVecCopy<uint2>(src_ptr, dst_ptr, n, elem_bytes, desc, stream)) return;
+        if (elem_bytes < 4 && TryLaunchRowVecCopy<uint32_t>(src_ptr, dst_ptr, n, elem_bytes, desc, stream)) return;
+        if (TryLaunchRowVecCopy<SrcT>(src_ptr, dst_ptr, n, elem_bytes, desc, stream)) return;
+      } else if constexpr (
+          (std::is_same_v<SrcT, __nv_bfloat16> && std::is_same_v<DstT, float>) ||
+          (std::is_same_v<SrcT, float> && std::is_same_v<DstT, __nv_bfloat16>)) {
         const int64_t cols = desc.sizes[last];
-        if (16 % elem_bytes == 0) {
-          const int64_t vec_elems = 16 / elem_bytes;
-          bool strides_aligned = ((cols % vec_elems) == 0) &&
-              ((reinterpret_cast<uintptr_t>(src_ptr) & 15u) == 0) &&
-              ((reinterpret_cast<uintptr_t>(dst_ptr) & 15u) == 0);
-          for (int d = 0; d < last && strides_aligned; ++d) {
-            if ((desc.src_strides[d] % vec_elems) != 0 || (desc.dst_strides[d] % vec_elems) != 0) {
-              strides_aligned = false;
-            }
-          }
-          if (strides_aligned) {
-            const int64_t cols_vec = cols / vec_elems;
-            const int64_t total_vecs = n / vec_elems;
-            const int blocks = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
-            if (desc.ndim == 2) {
-              Copy2DRowVecKernel<uint4><<<blocks, threads, 0, stream>>>(
-                  static_cast<const uint4*>(src_ptr), static_cast<uint4*>(dst_ptr),
-                  desc.sizes[0], cols_vec,
-                  desc.src_strides[0] / vec_elems, desc.dst_strides[0] / vec_elems);
-            } else {
-              CopyNDRowVecKernel<uint4><<<blocks, threads, 0, stream>>>(
-                  static_cast<const uint4*>(src_ptr), static_cast<uint4*>(dst_ptr),
-                  total_vecs, cols_vec, vec_elems, desc);
-            }
-            return;
+        constexpr uintptr_t src_align = std::is_same_v<SrcT, float> ? 15u : 7u;
+        constexpr uintptr_t dst_align = std::is_same_v<DstT, float> ? 15u : 7u;
+        const int64_t total_vecs = n >> 2;
+        bool ok = ((cols & 3) == 0) &&
+            ((reinterpret_cast<uintptr_t>(src_ptr) & src_align) == 0) &&
+            ((reinterpret_cast<uintptr_t>(dst_ptr) & dst_align) == 0) &&
+            (total_vecs <= INT32_MAX) && ((cols >> 2) <= INT32_MAX);
+        for (int d = 0; d < last && ok; ++d) {
+          if ((desc.src_strides[d] & 3) != 0 || (desc.dst_strides[d] & 3) != 0 || desc.sizes[d] > INT32_MAX) {
+            ok = false;
           }
         }
-        if (desc.ndim == 2) {
-          const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
-          Copy2DRowVecKernel<SrcT><<<blocks, threads, 0, stream>>>(
-              static_cast<const SrcT*>(src_ptr), static_cast<SrcT*>(dst_ptr),
-              desc.sizes[0], cols, desc.src_strides[0], desc.dst_strides[0]);
+        if (ok) {
+          FastNDDesc outer{};
+          outer.ndim = last;
+          for (int d = 0; d < last; ++d) {
+            outer.div[d] = FastDivmod32::Make(static_cast<uint32_t>(desc.sizes[d]));
+            outer.src_strides[d] = desc.src_strides[d] >> 2;
+            outer.dst_strides[d] = desc.dst_strides[d] >> 2;
+          }
+          const int blocks = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+          if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) {
+            CopyNDRowCastBF16ToF32Vec4Kernel<<<blocks, threads, 0, stream>>>(
+                static_cast<const uint2*>(src_ptr), static_cast<float4*>(dst_ptr),
+                static_cast<uint32_t>(total_vecs),
+                FastDivmod32::Make(static_cast<uint32_t>(cols >> 2)), outer);
+          } else {
+            CopyNDRowCastF32ToBF16Vec4Kernel<<<blocks, threads, 0, stream>>>(
+                static_cast<const float4*>(src_ptr), static_cast<uint2*>(dst_ptr),
+                static_cast<uint32_t>(total_vecs),
+                FastDivmod32::Make(static_cast<uint32_t>(cols >> 2)), outer);
+          }
           return;
         }
       }
     }
+
+    // 2. Generalized 32x32 shared-memory tiled transpose (same-dtype or mixed-dtype cast)
+    if (TryLaunchTiledTranspose<SrcT, DstT>(src_ptr, dst_ptr, desc, stream)) {
+      return;
+    }
+
+    // 3. Fast 32-bit divmod strided fallback
+    bool fits32 = (n <= INT32_MAX);
+    for (int d = 0; d < desc.ndim && fits32; ++d) {
+      if (desc.sizes[d] > INT32_MAX) fits32 = false;
+    }
     const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
+    if (fits32) {
+      FastNDDesc fdesc{};
+      fdesc.ndim = desc.ndim;
+      for (int d = 0; d < desc.ndim; ++d) {
+        fdesc.div[d] = FastDivmod32::Make(static_cast<uint32_t>(desc.sizes[d]));
+        fdesc.src_strides[d] = desc.src_strides[d];
+        fdesc.dst_strides[d] = desc.dst_strides[d];
+      }
+      StridedCopyFast32Kernel<SrcT, DstT><<<blocks, threads, 0, stream>>>(
+          static_cast<const SrcT*>(src_ptr), static_cast<DstT*>(dst_ptr),
+          static_cast<uint32_t>(n), fdesc);
+      return;
+    }
     StridedCopyKernel<SrcT, DstT><<<blocks, threads, 0, stream>>>(
         static_cast<const SrcT*>(src_ptr), static_cast<DstT*>(dst_ptr), n, desc);
   }
@@ -347,13 +743,38 @@ bool TryDeviceCopy(const at::Tensor& src_in, const at::Tensor& dst) {
   StridedCopyDesc desc{};
   if (!same_dense) {
     if (dst.dim() > kCopyMaxDims) return false;
-    // Coalesce size-1 dimensions and adjacent contiguous dimensions for faster indexing.
-    int nd = 0;
+    // Sort non-unit dimensions by descending (dst_stride, src_stride) so that the
+    // fastest-varying dst dimension (stride == 1) is always innermost (desc.ndim - 1),
+    // maximizing coalescing and exposing adjacent dims for coalescing (e.g. preserved-stride clone).
+    struct DimTriple {
+      int64_t sz;
+      int64_t ss;
+      int64_t ds;
+    };
+    DimTriple raw[kCopyMaxDims];
+    int raw_n = 0;
     for (int i = 0; i < dst.dim(); ++i) {
       const int64_t sz = dst.size(i);
       if (sz == 1) continue;
-      const int64_t ss = src.stride(i);
-      const int64_t ds = dst.stride(i);
+      raw[raw_n++] = {sz, src.stride(i), dst.stride(i)};
+    }
+    // Insertion sort descending by dst_stride, tie-breaking by src_stride descending
+    // (so stride==1 ends up at the very end, and if both ds==1, ss==1 ends up last).
+    for (int i = 1; i < raw_n; ++i) {
+      DimTriple key = raw[i];
+      int j = i - 1;
+      while (j >= 0 && (raw[j].ds < key.ds || (raw[j].ds == key.ds && raw[j].ss < key.ss))) {
+        raw[j + 1] = raw[j];
+        --j;
+      }
+      raw[j + 1] = key;
+    }
+    // Coalesce adjacent contiguous dimensions.
+    int nd = 0;
+    for (int i = 0; i < raw_n; ++i) {
+      const int64_t sz = raw[i].sz;
+      const int64_t ss = raw[i].ss;
+      const int64_t ds = raw[i].ds;
       if (nd > 0 &&
           desc.src_strides[nd - 1] == sz * ss &&
           desc.dst_strides[nd - 1] == sz * ds) {
@@ -630,6 +1051,7 @@ struct ChunkCatBatchDesc {
   int64_t chunk_elems[kChunkCatBatchMax];
   int64_t valid_elems[kChunkCatBatchMax];
   int64_t col_offsets[kChunkCatBatchMax];
+  int block_prefix[kChunkCatBatchMax + 1];
 };
 
 template <typename T>
@@ -638,7 +1060,22 @@ __global__ void ChunkCatLead1BatchedKernel(
     T* __restrict__ dst,
     int64_t num_chunks,
     int64_t total_chunk_elems) {
-  const int ti = blockIdx.z;
+  const int bx = static_cast<int>(blockIdx.x);
+  // Binary search block_prefix[0..desc.count] to locate tensor slot ti
+  int lo = 0;
+  int hi = desc.count - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (bx < desc.block_prefix[mid + 1]) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const int ti = lo;
+  const int local_bx = bx - desc.block_prefix[ti];
+  const int local_grid = desc.block_prefix[ti + 1] - desc.block_prefix[ti];
+
   const int64_t c = blockIdx.y;
   const int64_t ce = desc.chunk_elems[ti];
   const int64_t ve = desc.valid_elems[ti];
@@ -646,39 +1083,89 @@ __global__ void ChunkCatLead1BatchedKernel(
   const T* __restrict__ src = static_cast<const T*>(desc.srcs[ti]);
   T* __restrict__ dst_row = dst + c * total_chunk_elems + col_off;
   const int64_t src_base = c * ce;
-  const int64_t step = int64_t(blockDim.x) * gridDim.x;
-  for (int64_t e = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; e < ce; e += step) {
-    const int64_t src_idx = src_base + e;
-    dst_row[e] = (src_idx < ve) ? src[src_idx] : T(0);
+  const int64_t valid_in_chunk = (src_base < ve) ? ((ve - src_base < ce) ? (ve - src_base) : ce) : 0;
+
+  constexpr int64_t elem_bytes = static_cast<int64_t>(sizeof(T));
+  const int64_t step_t = int64_t(blockDim.x) * local_grid;
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+
+  if constexpr (16 % elem_bytes == 0) {
+    constexpr int64_t vec_elems = 16 / elem_bytes;
+    const uintptr_t s_addr = reinterpret_cast<uintptr_t>(src + src_base);
+    const uintptr_t d_addr = reinterpret_cast<uintptr_t>(dst_row);
+    if (((s_addr | d_addr) & 15u) == 0 && valid_in_chunk >= vec_elems) {
+      const int64_t valid_vecs = valid_in_chunk / vec_elems;
+      const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src + src_base);
+      uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(dst_row);
+      for (int64_t v = tid0; v < valid_vecs; v += step_t) {
+        dst_v[v] = src_v[v];
+      }
+      const int64_t tail_start = valid_vecs * vec_elems;
+      for (int64_t e = tail_start + tid0; e < ce; e += step_t) {
+        dst_row[e] = (e < valid_in_chunk) ? src[src_base + e] : T(0);
+      }
+      return;
+    }
+    // 8-byte aligned fallback (e.g. col_off aligned to 4 BF16 or 2 FP32)
+    if constexpr (8 % elem_bytes == 0) {
+      constexpr int64_t vec2_elems = 8 / elem_bytes;
+      if (((s_addr | d_addr) & 7u) == 0 && valid_in_chunk >= vec2_elems) {
+        const int64_t valid_vecs = valid_in_chunk / vec2_elems;
+        const uint2* __restrict__ src_v = reinterpret_cast<const uint2*>(src + src_base);
+        uint2* __restrict__ dst_v = reinterpret_cast<uint2*>(dst_row);
+        for (int64_t v = tid0; v < valid_vecs; v += step_t) {
+          dst_v[v] = src_v[v];
+        }
+        const int64_t tail_start = valid_vecs * vec2_elems;
+        for (int64_t e = tail_start + tid0; e < ce; e += step_t) {
+          dst_row[e] = (e < valid_in_chunk) ? src[src_base + e] : T(0);
+        }
+        return;
+      }
+    }
+  }
+
+  for (int64_t e = tid0; e < ce; e += step_t) {
+    dst_row[e] = (e < valid_in_chunk) ? src[src_base + e] : T(0);
   }
 }
 
 template <typename T>
 void LaunchChunkCatLead1Batched(
-    const ChunkCatBatchDesc& desc, void* dst, int64_t num_chunks,
-    int64_t total_chunk_elems, int64_t max_ce, cudaStream_t stream) {
-  if (desc.count == 0 || max_ce == 0) return;
+    ChunkCatBatchDesc desc, void* dst, int64_t num_chunks,
+    int64_t total_chunk_elems, cudaStream_t stream) {
+  if (desc.count == 0) return;
   constexpr int threads = 256;
-  const unsigned int bx = static_cast<unsigned int>(std::min<int64_t>((max_ce + threads - 1) / threads, 1024));
-  const dim3 grid(bx, static_cast<unsigned int>(num_chunks), static_cast<unsigned int>(desc.count));
+  constexpr int64_t elem_bytes = static_cast<int64_t>(sizeof(T));
+  constexpr int64_t vec_elems = (16 % elem_bytes == 0) ? (16 / elem_bytes) : 1;
+  desc.block_prefix[0] = 0;
+  for (int i = 0; i < desc.count; ++i) {
+    const int64_t ce_vec = (desc.chunk_elems[i] + vec_elems - 1) / vec_elems;
+    const int b = static_cast<int>(std::min<int64_t>(
+        std::max<int64_t>(1, (ce_vec + threads * 2 - 1) / (threads * 2)), 256));
+    desc.block_prefix[i + 1] = desc.block_prefix[i] + b;
+  }
+  const int total_bx = desc.block_prefix[desc.count];
+  if (total_bx <= 0) return;
+  const dim3 grid(static_cast<unsigned int>(total_bx), static_cast<unsigned int>(num_chunks));
   ChunkCatLead1BatchedKernel<T><<<grid, threads, 0, stream>>>(
       desc, static_cast<T*>(dst), num_chunks, total_chunk_elems);
 }
 
 bool DispatchChunkCatLead1Batched(
     at::ScalarType dt, const ChunkCatBatchDesc& desc, void* dst,
-    int64_t num_chunks, int64_t total_chunk_elems, int64_t max_ce, cudaStream_t stream) {
+    int64_t num_chunks, int64_t total_chunk_elems, cudaStream_t stream) {
   switch (dt) {
-    case at::kFloat:    LaunchChunkCatLead1Batched<float>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kBFloat16: LaunchChunkCatLead1Batched<__nv_bfloat16>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kHalf:     LaunchChunkCatLead1Batched<__half>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kDouble:   LaunchChunkCatLead1Batched<double>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kLong:     LaunchChunkCatLead1Batched<int64_t>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kInt:      LaunchChunkCatLead1Batched<int32_t>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kShort:    LaunchChunkCatLead1Batched<int16_t>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kChar:     LaunchChunkCatLead1Batched<int8_t>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kByte:     LaunchChunkCatLead1Batched<uint8_t>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
-    case at::kBool:     LaunchChunkCatLead1Batched<bool>(desc, dst, num_chunks, total_chunk_elems, max_ce, stream); return true;
+    case at::kFloat:    LaunchChunkCatLead1Batched<float>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kBFloat16: LaunchChunkCatLead1Batched<__nv_bfloat16>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kHalf:     LaunchChunkCatLead1Batched<__half>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kDouble:   LaunchChunkCatLead1Batched<double>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kLong:     LaunchChunkCatLead1Batched<int64_t>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kInt:      LaunchChunkCatLead1Batched<int32_t>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kShort:    LaunchChunkCatLead1Batched<int16_t>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kChar:     LaunchChunkCatLead1Batched<int8_t>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kByte:     LaunchChunkCatLead1Batched<uint8_t>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
+    case at::kBool:     LaunchChunkCatLead1Batched<bool>(desc, dst, num_chunks, total_chunk_elems, stream); return true;
     default: return false;
   }
 }
@@ -695,7 +1182,6 @@ void ExecuteChunkCatInto(
     while (idx < tensors.size()) {
       ChunkCatBatchDesc desc{};
       desc.count = 0;
-      int64_t max_ce = 0;
       while (idx < tensors.size() && desc.count < kChunkCatBatchMax) {
         at::Tensor src = tensors[idx].is_contiguous() ? tensors[idx] : tensors[idx].contiguous();
         keep_alive.push_back(src);
@@ -704,13 +1190,12 @@ void ExecuteChunkCatInto(
         desc.chunk_elems[slot] = plan.chunk_elems[idx];
         desc.valid_elems[slot] = plan.valid_elems[idx];
         desc.col_offsets[slot] = col_offset;
-        if (plan.chunk_elems[idx] > max_ce) max_ce = plan.chunk_elems[idx];
         col_offset += plan.chunk_elems[idx];
         ++idx;
       }
       const bool ok = DispatchChunkCatLead1Batched(
           plan.dtype, desc, dst.mutable_data_ptr(), num_chunks,
-          plan.total_chunk_elems, max_ce, stream);
+          plan.total_chunk_elems, stream);
       TORCH_CHECK(ok, "ChunkCatLead1Batched unsupported dtype");
     }
   } else {
@@ -727,6 +1212,144 @@ void ExecuteChunkCatInto(
   }
   auto err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "NVIDIA ChunkCat kernel failed: ", cudaGetErrorString(err));
+}
+
+// Multi-tensor batched _foreach_copy_ for contiguous same-shape tensors (F32->BF16, BF16->F32, same-dtype)
+constexpr int kForeachCopyMax = 64;
+
+struct ForeachCopyBatch {
+  int count;
+  const void* srcs[kForeachCopyMax];
+  void* dsts[kForeachCopyMax];
+  int64_t numels[kForeachCopyMax];
+  int block_prefix[kForeachCopyMax + 1];
+};
+
+__device__ __forceinline__ int FindBatchSlot(const int* prefix, int count, int bx) {
+  int lo = 0;
+  int hi = count - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (bx < prefix[mid + 1]) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+__global__ void ForeachCastF32ToBF16Kernel(ForeachCopyBatch b) {
+  const int bx = static_cast<int>(blockIdx.x);
+  const int ti = FindBatchSlot(b.block_prefix, b.count, bx);
+  const int local_bx = bx - b.block_prefix[ti];
+  const int local_grid = b.block_prefix[ti + 1] - b.block_prefix[ti];
+  const int64_t n = b.numels[ti];
+  const float* __restrict__ src = static_cast<const float*>(b.srcs[ti]);
+  __nv_bfloat16* __restrict__ dst = static_cast<__nv_bfloat16*>(b.dsts[ti]);
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+  const int64_t step = int64_t(local_grid) * blockDim.x;
+  if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) & 7u) == 0) {
+    const int64_t nv = n >> 2;
+    const float4* __restrict__ sv = reinterpret_cast<const float4*>(src);
+    uint2* __restrict__ dv = reinterpret_cast<uint2*>(dst);
+    for (int64_t i = tid0; i < nv; i += step) {
+      const float4 f = sv[i];
+      const __nv_bfloat162 p0 = __float22bfloat162_rn(make_float2(f.x, f.y));
+      const __nv_bfloat162 p1 = __float22bfloat162_rn(make_float2(f.z, f.w));
+      uint2 r;
+      r.x = *reinterpret_cast<const unsigned int*>(&p0);
+      r.y = *reinterpret_cast<const unsigned int*>(&p1);
+      dv[i] = r;
+    }
+    const int64_t tail = nv << 2;
+    for (int64_t i = tail + tid0; i < n; i += step) {
+      dst[i] = __float2bfloat16(src[i]);
+    }
+  } else {
+    for (int64_t i = tid0; i < n; i += step) {
+      dst[i] = __float2bfloat16(src[i]);
+    }
+  }
+}
+
+__global__ void ForeachCastBF16ToF32Kernel(ForeachCopyBatch b) {
+  const int bx = static_cast<int>(blockIdx.x);
+  const int ti = FindBatchSlot(b.block_prefix, b.count, bx);
+  const int local_bx = bx - b.block_prefix[ti];
+  const int local_grid = b.block_prefix[ti + 1] - b.block_prefix[ti];
+  const int64_t n = b.numels[ti];
+  const __nv_bfloat16* __restrict__ src = static_cast<const __nv_bfloat16*>(b.srcs[ti]);
+  float* __restrict__ dst = static_cast<float*>(b.dsts[ti]);
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+  const int64_t step = int64_t(local_grid) * blockDim.x;
+  if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+    const int64_t nv = n >> 2;
+    const uint2* __restrict__ sv = reinterpret_cast<const uint2*>(src);
+    float4* __restrict__ dv = reinterpret_cast<float4*>(dst);
+    for (int64_t i = tid0; i < nv; i += step) {
+      const uint2 v = sv[i];
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+      dv[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    const int64_t tail = nv << 2;
+    for (int64_t i = tail + tid0; i < n; i += step) {
+      dst[i] = __bfloat162float(src[i]);
+    }
+  } else {
+    for (int64_t i = tid0; i < n; i += step) {
+      dst[i] = __bfloat162float(src[i]);
+    }
+  }
+}
+
+__global__ void ForeachCopyBytesKernel(ForeachCopyBatch b) {
+  const int bx = static_cast<int>(blockIdx.x);
+  const int ti = FindBatchSlot(b.block_prefix, b.count, bx);
+  const int local_bx = bx - b.block_prefix[ti];
+  const int local_grid = b.block_prefix[ti + 1] - b.block_prefix[ti];
+  const int64_t nbytes = b.numels[ti];
+  const uint8_t* __restrict__ src = static_cast<const uint8_t*>(b.srcs[ti]);
+  uint8_t* __restrict__ dst = static_cast<uint8_t*>(b.dsts[ti]);
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+  const int64_t step = int64_t(local_grid) * blockDim.x;
+  if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0) {
+    const int64_t nv = nbytes >> 4;
+    const uint4* __restrict__ sv = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ dv = reinterpret_cast<uint4*>(dst);
+    for (int64_t i = tid0; i < nv; i += step) {
+      dv[i] = sv[i];
+    }
+    const int64_t tail = nv << 4;
+    for (int64_t i = tail + tid0; i < nbytes; i += step) {
+      dst[i] = src[i];
+    }
+  } else {
+    for (int64_t i = tid0; i < nbytes; i += step) {
+      dst[i] = src[i];
+    }
+  }
+}
+
+void FlushForeachCopyBatch(ForeachCopyBatch& b, int mode, cudaStream_t stream) {
+  if (b.count == 0) return;
+  constexpr int threads = 256;
+  b.block_prefix[0] = 0;
+  for (int i = 0; i < b.count; ++i) {
+    const int64_t work = (mode == 2) ? ((b.numels[i] + 15) >> 4) : ((b.numels[i] + 3) >> 2);
+    const int blks = static_cast<int>(std::min<int64_t>(
+        std::max<int64_t>(1, (work + threads * 4 - 1) / (threads * 4)), 512));
+    b.block_prefix[i + 1] = b.block_prefix[i] + blks;
+  }
+  const int total_bx = b.block_prefix[b.count];
+  if (mode == 0) {
+    ForeachCastF32ToBF16Kernel<<<total_bx, threads, 0, stream>>>(b);
+  } else if (mode == 1) {
+    ForeachCastBF16ToF32Kernel<<<total_bx, threads, 0, stream>>>(b);
+  } else {
+    ForeachCopyBytesKernel<<<total_bx, threads, 0, stream>>>(b);
+  }
+  b.count = 0;
 }
 
 }  // namespace
@@ -760,11 +1383,71 @@ void TryForeachCopyInplace(at::TensorList self, at::TensorList src, bool non_blo
   TORCH_CHECK(self.size() == src.size(),
               "_foreach_copy_: self and src must have the same length, got ",
               self.size(), " and ", src.size());
+  if (self.empty()) return;
+
+  ForeachCopyBatch batch{};
+  batch.count = 0;
+  int cur_mode = -1;
+  c10::Device cur_dev(c10::kCPU);
+  cudaStream_t cur_stream = nullptr;
+
+  auto flush = [&]() {
+    if (batch.count > 0) {
+      const c10::OptionalDeviceGuard guard(cur_dev);
+      FlushForeachCopyBatch(batch, cur_mode, cur_stream);
+    }
+  };
+
   for (size_t i = 0; i < self.size(); ++i) {
-    if (!TryDeviceCopy(src[i], self[i])) {
-      self[i].copy_(src[i], non_blocking);
+    const at::Tensor& d = self[i];
+    const at::Tensor& s = src[i];
+    const bool eligible =
+        d.defined() && s.defined() &&
+        d.device().is_privateuseone() && s.device() == d.device() &&
+        d.layout() == at::kStrided && s.layout() == at::kStrided &&
+        !d.is_conj() && !d.is_neg() && !s.is_conj() && !s.is_neg() &&
+        d.sizes().equals(s.sizes()) &&
+        d.storage().data() != s.storage().data() &&
+        ((d.is_contiguous() && s.is_contiguous()) ||
+         (d.is_non_overlapping_and_dense() && s.is_non_overlapping_and_dense() &&
+          d.strides().equals(s.strides())));
+    int mode = -1;
+    int64_t payload = 0;
+    if (eligible && d.numel() > 0) {
+      if (s.scalar_type() == at::kFloat && d.scalar_type() == at::kBFloat16) {
+        mode = 0;
+        payload = d.numel();
+      } else if (s.scalar_type() == at::kBFloat16 && d.scalar_type() == at::kFloat) {
+        mode = 1;
+        payload = d.numel();
+      } else if (s.scalar_type() == d.scalar_type() && SupportedDtype(d.scalar_type())) {
+        mode = 2;
+        payload = d.numel() * d.element_size();
+      }
+    }
+    if (mode >= 0) {
+      if (batch.count > 0 && (mode != cur_mode || d.device() != cur_dev || batch.count == kForeachCopyMax)) {
+        flush();
+      }
+      if (batch.count == 0) {
+        cur_mode = mode;
+        cur_dev = d.device();
+        cur_stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(cur_dev.index()));
+      }
+      const int slot = batch.count++;
+      batch.srcs[slot] = s.const_data_ptr();
+      batch.dsts[slot] = d.mutable_data_ptr();
+      batch.numels[slot] = payload;
+    } else {
+      flush();
+      if (!TryDeviceCopy(s, d)) {
+        d.copy_(s, non_blocking);
+      }
     }
   }
+  flush();
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "NVIDIA TryForeachCopyInplace kernel failed: ", cudaGetErrorString(err));
 }
 
 

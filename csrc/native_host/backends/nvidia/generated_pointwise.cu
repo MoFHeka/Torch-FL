@@ -34,6 +34,183 @@ void Launch(int blocks, int threads, cudaStream_t stream, const void* input,
       static_cast<const T*>(input), static_cast<T*>(output), size, scalar);
 }
 
+struct MulFastDivmod32 {
+  uint32_t divisor;
+  uint32_t multiplier;
+  uint32_t shift;
+  __host__ static MulFastDivmod32 Make(uint32_t d) {
+    MulFastDivmod32 fd{d, 0u, 0u};
+    if (d <= 1u) { fd.divisor = 1u; return fd; }
+    uint32_t l = 0u;
+    while ((1ULL << l) < static_cast<uint64_t>(d)) ++l;
+    if ((1ULL << l) == static_cast<uint64_t>(d)) {
+      fd.multiplier = 0u;
+      fd.shift = l;
+    } else {
+      uint64_t m = ((1ULL << 32) * ((1ULL << l) - d)) / d + 1ULL;
+      fd.multiplier = static_cast<uint32_t>(m);
+      fd.shift = l - 1u;
+    }
+    return fd;
+  }
+  __device__ __forceinline__ uint32_t DivMod(uint32_t n, uint32_t& rem) const {
+    if (divisor == 1u) { rem = 0u; return n; }
+    if (multiplier == 0u) { rem = n & (divisor - 1u); return n >> shift; }
+    uint32_t t = __umulhi(multiplier, n);
+    uint32_t q = (t + ((n - t) >> 1)) >> shift;
+    rem = n - q * divisor;
+    return q;
+  }
+};
+
+struct MulFastOuterDesc {
+  int ndim;
+  MulFastDivmod32 div[PointwiseLayout::max_dimensions];
+  int64_t out_strides[PointwiseLayout::max_dimensions];
+  int64_t a_strides[PointwiseLayout::max_dimensions];
+  int64_t b_strides[PointwiseLayout::max_dimensions];
+};
+
+__global__ void MultiplyFlatF32Vec4Kernel(
+    const float4* __restrict__ a, const float4* __restrict__ b,
+    float4* __restrict__ out, int64_t n4) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += step) {
+    const float4 va = a[i];
+    const float4 vb = b[i];
+    out[i] = make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w);
+  }
+}
+
+__global__ void MultiplyFlatBF16Vec8Kernel(
+    const uint4* __restrict__ a, const uint4* __restrict__ b,
+    uint4* __restrict__ out, int64_t n8) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += step) {
+    const uint4 va = a[i];
+    const uint4 vb = b[i];
+    uint4 vo;
+    const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fa = __bfloat1622float2(pa[k]);
+      const float2 fb = __bfloat1622float2(pb[k]);
+      po[k] = __float22bfloat162_rn(make_float2(fa.x * fb.x, fa.y * fb.y));
+    }
+    out[i] = vo;
+  }
+}
+
+// Inner-contiguous / broadcast vectorized Multiply for FP32 (float4)
+// AContig / BContig indicate whether inner dim 0 has stride 1 (true) or stride 0 (broadcast scalar per row).
+template <bool AContig, bool BContig>
+__global__ void MultiplyRowF32Vec4Kernel(
+    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
+    uint32_t total_vecs, MulFastDivmod32 cols_div, MulFastOuterDesc outer) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < outer.ndim; ++d) {
+      uint32_t coord;
+      rem = outer.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * outer.out_strides[d];
+      oa += static_cast<int64_t>(coord) * outer.a_strides[d];
+      ob += static_cast<int64_t>(coord) * outer.b_strides[d];
+    }
+    float4 va, vb;
+    if constexpr (AContig) {
+      va = reinterpret_cast<const float4*>(a + oa)[c];
+    } else {
+      const float s = a[oa];
+      va = make_float4(s, s, s, s);
+    }
+    if constexpr (BContig) {
+      vb = reinterpret_cast<const float4*>(b + ob)[c];
+    } else {
+      const float s = b[ob];
+      vb = make_float4(s, s, s, s);
+    }
+    reinterpret_cast<float4*>(out + oo)[c] =
+        make_float4(va.x * vb.x, va.y * vb.y, va.z * vb.z, va.w * vb.w);
+  }
+}
+
+// Inner-contiguous / broadcast vectorized Multiply for BF16 (uint4 = 8x BF16)
+template <bool AContig, bool BContig>
+__global__ void MultiplyRowBF16Vec8Kernel(
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out,
+    uint32_t total_vecs, MulFastDivmod32 cols_div, MulFastOuterDesc outer) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < outer.ndim; ++d) {
+      uint32_t coord;
+      rem = outer.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * outer.out_strides[d];
+      oa += static_cast<int64_t>(coord) * outer.a_strides[d];
+      ob += static_cast<int64_t>(coord) * outer.b_strides[d];
+    }
+    uint4 vo;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    if constexpr (AContig && BContig) {
+      const uint4 va = reinterpret_cast<const uint4*>(a + oa)[c];
+      const uint4 vb = reinterpret_cast<const uint4*>(b + ob)[c];
+      const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+      const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fa = __bfloat1622float2(pa[k]);
+        const float2 fb = __bfloat1622float2(pb[k]);
+        po[k] = __float22bfloat162_rn(make_float2(fa.x * fb.x, fa.y * fb.y));
+      }
+    } else if constexpr (AContig && !BContig) {
+      const uint4 va = reinterpret_cast<const uint4*>(a + oa)[c];
+      const float sb = __bfloat162float(b[ob]);
+      const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fa = __bfloat1622float2(pa[k]);
+        po[k] = __float22bfloat162_rn(make_float2(fa.x * sb, fa.y * sb));
+      }
+    } else {
+      const float sa = __bfloat162float(a[oa]);
+      const uint4 vb = reinterpret_cast<const uint4*>(b + ob)[c];
+      const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fb = __bfloat1622float2(pb[k]);
+        po[k] = __float22bfloat162_rn(make_float2(sa * fb.x, sa * fb.y));
+      }
+    }
+    reinterpret_cast<uint4*>(out + oo)[c] = vo;
+  }
+}
+
+template <typename T>
+__global__ void MultiplyFast32StridedKernel(
+    const T* __restrict__ a, const T* __restrict__ b, T* __restrict__ out,
+    uint32_t count, MulFastOuterDesc desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+    uint32_t rem = i;
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < desc.ndim; ++d) {
+      uint32_t coord;
+      rem = desc.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * desc.out_strides[d];
+      oa += static_cast<int64_t>(coord) * desc.a_strides[d];
+      ob += static_cast<int64_t>(coord) * desc.b_strides[d];
+    }
+    out[oo] = T(float(a[oa]) * float(b[ob]));
+  }
+}
+
 template <typename T, bool Dense>
 __global__ void Multiply(const T* left, const T* right, T* output, int64_t count,
                          PointwiseLayout layout) {
@@ -42,14 +219,14 @@ __global__ void Multiply(const T* left, const T* right, T* output, int64_t count
     if constexpr (Dense) {
       output[i] = T(float(left[i]) * float(right[i]));
     } else {
-      int offsets[3]{};
-      auto linear = static_cast<int>(i);
+      int64_t offsets[3]{};
+      auto linear = i;
       for (int dim = 0; dim < layout.dimensions; ++dim) {
-        const auto size = static_cast<int>(layout.sizes[dim]);
+        const auto size = layout.sizes[dim];
         const auto coordinate = linear % size;
         linear /= size;
         for (int argument = 0; argument < 3; ++argument)
-          offsets[argument] += coordinate * static_cast<int>(layout.strides[argument][dim]);
+          offsets[argument] += coordinate * layout.strides[argument][dim];
       }
       output[offsets[0]] = T(float(left[offsets[1]]) * float(right[offsets[2]]));
     }
@@ -62,10 +239,89 @@ void MultiplyOnStream(int blocks, int threads, cudaStream_t stream, const void* 
   const auto* a = static_cast<const T*>(left);
   const auto* b = static_cast<const T*>(right);
   auto* out = static_cast<T*>(output);
-  if (layout.dimensions == 0)
+  if (layout.dimensions == 0) {
+    constexpr int64_t vec = 16 / static_cast<int64_t>(sizeof(T));
+    if ((count % vec) == 0 &&
+        ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+          reinterpret_cast<uintptr_t>(out)) & 15u) == 0) {
+      const int64_t nv = count / vec;
+      const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+      if constexpr (std::is_same_v<T, float>) {
+        MultiplyFlatF32Vec4Kernel<<<vb, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(a), reinterpret_cast<const float4*>(b),
+            reinterpret_cast<float4*>(out), nv);
+      } else {
+        MultiplyFlatBF16Vec8Kernel<<<vb, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(a), reinterpret_cast<const uint4*>(b),
+            reinterpret_cast<uint4*>(out), nv);
+      }
+      return;
+    }
     Multiply<T, true><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
-  else
-    Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+    return;
+  }
+
+  // Vectorized inner-contiguous / broadcast path: dim 0 is innermost in TensorIterator
+  constexpr int64_t vec = 16 / static_cast<int64_t>(sizeof(T));
+  const int64_t s0 = layout.sizes[0];
+  const int64_t os0 = layout.strides[0][0];
+  const int64_t as0 = layout.strides[1][0];
+  const int64_t bs0 = layout.strides[2][0];
+  const int64_t total_vecs = count / vec;
+  if (os0 == 1 && (as0 == 1 || as0 == 0) && (bs0 == 1 || bs0 == 0) && (as0 == 1 || bs0 == 1) &&
+      (s0 % vec == 0) && total_vecs <= INT32_MAX && (s0 / vec) <= INT32_MAX &&
+      ((reinterpret_cast<uintptr_t>(out) & 15u) == 0) &&
+      (as0 == 0 || (reinterpret_cast<uintptr_t>(a) & 15u) == 0) &&
+      (bs0 == 0 || (reinterpret_cast<uintptr_t>(b) & 15u) == 0)) {
+    bool aligned = true;
+    for (int d = 1; d < layout.dimensions && aligned; ++d) {
+      if (layout.sizes[d] > INT32_MAX || (layout.strides[0][d] % vec) != 0) aligned = false;
+      if (as0 == 1 && (layout.strides[1][d] % vec) != 0) aligned = false;
+      if (bs0 == 1 && (layout.strides[2][d] % vec) != 0) aligned = false;
+    }
+    if (aligned) {
+      MulFastOuterDesc outer{};
+      outer.ndim = layout.dimensions - 1;
+      for (int d = 1; d < layout.dimensions; ++d) {
+        outer.div[d - 1] = MulFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+        outer.out_strides[d - 1] = layout.strides[0][d];
+        outer.a_strides[d - 1] = layout.strides[1][d];
+        outer.b_strides[d - 1] = layout.strides[2][d];
+      }
+      const int vb = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+      const auto cdiv = MulFastDivmod32::Make(static_cast<uint32_t>(s0 / vec));
+      if constexpr (std::is_same_v<T, float>) {
+        if (as0 == 1 && bs0 == 1) MultiplyRowF32Vec4Kernel<true, true><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+        else if (as0 == 1) MultiplyRowF32Vec4Kernel<true, false><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+        else MultiplyRowF32Vec4Kernel<false, true><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+      } else {
+        if (as0 == 1 && bs0 == 1) MultiplyRowBF16Vec8Kernel<true, true><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+        else if (as0 == 1) MultiplyRowBF16Vec8Kernel<true, false><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+        else MultiplyRowBF16Vec8Kernel<false, true><<<vb, threads, 0, stream>>>(a, b, out, static_cast<uint32_t>(total_vecs), cdiv, outer);
+      }
+      return;
+    }
+  }
+
+  // Fast 32-bit divmod strided fallback
+  bool fits32 = (count <= INT32_MAX);
+  for (int d = 0; d < layout.dimensions && fits32; ++d) {
+    if (layout.sizes[d] > INT32_MAX) fits32 = false;
+  }
+  if (fits32) {
+    MulFastOuterDesc fdesc{};
+    fdesc.ndim = layout.dimensions;
+    for (int d = 0; d < layout.dimensions; ++d) {
+      fdesc.div[d] = MulFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+      fdesc.out_strides[d] = layout.strides[0][d];
+      fdesc.a_strides[d] = layout.strides[1][d];
+      fdesc.b_strides[d] = layout.strides[2][d];
+    }
+    MultiplyFast32StridedKernel<T><<<blocks, threads, 0, stream>>>(
+        a, b, out, static_cast<uint32_t>(count), fdesc);
+    return;
+  }
+  Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
 }
 
 template <typename T, bool Dense>

@@ -86,4 +86,22 @@ at::Tensor TryExp(const at::Tensor& self);
 at::Tensor TrySigmoid(const at::Tensor& self);
 at::Tensor TryFastMul(const at::Tensor& left, const at::Tensor& right);
 
+
+// Multi-tensor batched _foreach_* native CUDA implementations (AdamW / clip_grad_norm_)
+void TryForeachMulScalarInplace(at::TensorList self, const c10::Scalar& scalar);
+void TryForeachMulScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars);
+void TryForeachMulTensorInplace(at::TensorList self, const at::Tensor& other);
+void TryForeachAddScalarInplace(at::TensorList self, const c10::Scalar& scalar);
+void TryForeachAddScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars);
+void TryForeachAddListInplace(at::TensorList self, at::TensorList other, const c10::Scalar& alpha);
+void TryForeachDivScalarInplace(at::TensorList self, const c10::Scalar& scalar);
+void TryForeachDivScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars);
+void TryForeachLerpScalarInplace(at::TensorList self, at::TensorList tensors1, const c10::Scalar& weight);
+void TryForeachLerpScalarListInplace(at::TensorList self, at::TensorList tensors1, at::ArrayRef<at::Scalar> weights);
+void TryForeachAddcmulScalarInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, const c10::Scalar& value);
+void TryForeachAddcmulScalarListInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, at::ArrayRef<at::Scalar> scalars);
+void TryForeachAddcdivScalarInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, const c10::Scalar& value);
+void TryForeachAddcdivScalarListInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, at::ArrayRef<at::Scalar> scalars);
+std::vector<at::Tensor> TryForeachSqrt(at::TensorList self);
+
 }  // namespace flagos::nvidia

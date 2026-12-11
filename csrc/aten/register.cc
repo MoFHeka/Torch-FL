@@ -2124,6 +2124,21 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_chunk_cat", DeviceChunkCat);
   m.impl("_chunk_cat.out", DeviceChunkCatOut);
   m.impl("_foreach_copy_", DeviceForeachCopyInplace);
+  m.impl("_foreach_mul_.Scalar", ::flagos::nvidia::TryForeachMulScalarInplace);
+  m.impl("_foreach_mul_.ScalarList", ::flagos::nvidia::TryForeachMulScalarListInplace);
+  m.impl("_foreach_mul_.Tensor", ::flagos::nvidia::TryForeachMulTensorInplace);
+  m.impl("_foreach_add_.Scalar", ::flagos::nvidia::TryForeachAddScalarInplace);
+  m.impl("_foreach_add_.ScalarList", ::flagos::nvidia::TryForeachAddScalarListInplace);
+  m.impl("_foreach_add_.List", ::flagos::nvidia::TryForeachAddListInplace);
+  m.impl("_foreach_div_.Scalar", ::flagos::nvidia::TryForeachDivScalarInplace);
+  m.impl("_foreach_div_.ScalarList", ::flagos::nvidia::TryForeachDivScalarListInplace);
+  m.impl("_foreach_lerp_.Scalar", ::flagos::nvidia::TryForeachLerpScalarInplace);
+  m.impl("_foreach_lerp_.ScalarList", ::flagos::nvidia::TryForeachLerpScalarListInplace);
+  m.impl("_foreach_addcmul_.Scalar", ::flagos::nvidia::TryForeachAddcmulScalarInplace);
+  m.impl("_foreach_addcmul_.ScalarList", ::flagos::nvidia::TryForeachAddcmulScalarListInplace);
+  m.impl("_foreach_addcdiv_.Scalar", ::flagos::nvidia::TryForeachAddcdivScalarInplace);
+  m.impl("_foreach_addcdiv_.ScalarList", ::flagos::nvidia::TryForeachAddcdivScalarListInplace);
+  m.impl("_foreach_sqrt", ::flagos::nvidia::TryForeachSqrt);
   m.impl("nll_loss_forward", DeviceNllLossForward);
   m.impl("nll_loss_backward", DeviceNllLossBackward);
   m.impl("mse_loss_backward",

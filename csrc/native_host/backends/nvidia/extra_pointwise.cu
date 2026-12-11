@@ -42,6 +42,43 @@ struct TernaryLayout {
   int64_t c_strides[kMaxDims];
 };
 
+struct PtFastDivmod32 {
+  uint32_t divisor;
+  uint32_t multiplier;
+  uint32_t shift;
+  __host__ static PtFastDivmod32 Make(uint32_t d) {
+    PtFastDivmod32 fd{d, 0u, 0u};
+    if (d <= 1u) { fd.divisor = 1u; return fd; }
+    uint32_t l = 0u;
+    while ((1ULL << l) < static_cast<uint64_t>(d)) ++l;
+    if ((1ULL << l) == static_cast<uint64_t>(d)) {
+      fd.multiplier = 0u;
+      fd.shift = l;
+    } else {
+      uint64_t m = ((1ULL << 32) * ((1ULL << l) - d)) / d + 1ULL;
+      fd.multiplier = static_cast<uint32_t>(m);
+      fd.shift = l - 1u;
+    }
+    return fd;
+  }
+  __device__ __forceinline__ uint32_t DivMod(uint32_t n, uint32_t& rem) const {
+    if (divisor == 1u) { rem = 0u; return n; }
+    if (multiplier == 0u) { rem = n & (divisor - 1u); return n >> shift; }
+    uint32_t t = __umulhi(multiplier, n);
+    uint32_t q = (t + ((n - t) >> 1)) >> shift;
+    rem = n - q * divisor;
+    return q;
+  }
+};
+
+struct BinaryFastOuterDesc {
+  int ndim;
+  PtFastDivmod32 div[kMaxDims];
+  int64_t out_strides[kMaxDims];
+  int64_t a_strides[kMaxDims];
+  int64_t b_strides[kMaxDims];
+};
+
 template <typename T>
 __device__ __forceinline__ float ToF32(T v) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>) return __bfloat162float(v);
@@ -159,6 +196,371 @@ __global__ void SiluBackwardKernel(
     const float s = 1.0f / (1.0f + expf(-x));
     const float res = g * s * (1.0f + x * (1.0f - s));
     out[oo] = FromF32<T>(res);
+  }
+}
+
+// --- Vectorized AddSub & SiluBackward helpers ---
+template <bool Sub>
+__global__ void AddSubFlatF32Vec4Kernel(
+    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
+    int64_t n, float alpha) {
+  const int64_t n4 = n >> 2;
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const float4* __restrict__ a4 = reinterpret_cast<const float4*>(a);
+  const float4* __restrict__ b4 = reinterpret_cast<const float4*>(b);
+  float4* __restrict__ o4 = reinterpret_cast<float4*>(out);
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += step) {
+    const float4 va = a4[i];
+    const float4 vb = b4[i];
+    if constexpr (Sub) {
+      o4[i] = make_float4(va.x - alpha * vb.x, va.y - alpha * vb.y,
+                          va.z - alpha * vb.z, va.w - alpha * vb.w);
+    } else {
+      o4[i] = make_float4(va.x + alpha * vb.x, va.y + alpha * vb.y,
+                          va.z + alpha * vb.z, va.w + alpha * vb.w);
+    }
+  }
+  const int64_t tail = n4 << 2;
+  for (int64_t i = tail + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    out[i] = Sub ? (a[i] - alpha * b[i]) : (a[i] + alpha * b[i]);
+  }
+}
+
+template <bool Sub>
+__global__ void AddSubFlatBF16Vec8Kernel(
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out,
+    int64_t n, float alpha) {
+  const int64_t n8 = n >> 3;
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const uint4* __restrict__ a8 = reinterpret_cast<const uint4*>(a);
+  const uint4* __restrict__ b8 = reinterpret_cast<const uint4*>(b);
+  uint4* __restrict__ o8 = reinterpret_cast<uint4*>(out);
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += step) {
+    const uint4 va = a8[i];
+    const uint4 vb = b8[i];
+    uint4 vo;
+    const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fa = __bfloat1622float2(pa[k]);
+      const float2 fb = __bfloat1622float2(pb[k]);
+      const float r0 = Sub ? (fa.x - alpha * fb.x) : (fa.x + alpha * fb.x);
+      const float r1 = Sub ? (fa.y - alpha * fb.y) : (fa.y + alpha * fb.y);
+      po[k] = __float22bfloat162_rn(make_float2(r0, r1));
+    }
+    o8[i] = vo;
+  }
+  const int64_t tail = n8 << 3;
+  for (int64_t i = tail + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    const float fa = __bfloat162float(a[i]);
+    const float fb = __bfloat162float(b[i]);
+    out[i] = __float2bfloat16(Sub ? (fa - alpha * fb) : (fa + alpha * fb));
+  }
+}
+
+template <bool Sub, bool AContig, bool BContig>
+__global__ void AddSubRowF32Vec4Kernel(
+    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
+    uint32_t total_vecs, float alpha, PtFastDivmod32 cols_div, BinaryFastOuterDesc outer) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < outer.ndim; ++d) {
+      uint32_t coord;
+      rem = outer.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * outer.out_strides[d];
+      oa += static_cast<int64_t>(coord) * outer.a_strides[d];
+      ob += static_cast<int64_t>(coord) * outer.b_strides[d];
+    }
+    float4 va, vb;
+    if constexpr (AContig) va = reinterpret_cast<const float4*>(a + oa)[c];
+    else { float s = a[oa]; va = make_float4(s, s, s, s); }
+    if constexpr (BContig) vb = reinterpret_cast<const float4*>(b + ob)[c];
+    else { float s = b[ob]; vb = make_float4(s, s, s, s); }
+    if constexpr (Sub) {
+      reinterpret_cast<float4*>(out + oo)[c] =
+          make_float4(va.x - alpha * vb.x, va.y - alpha * vb.y,
+                      va.z - alpha * vb.z, va.w - alpha * vb.w);
+    } else {
+      reinterpret_cast<float4*>(out + oo)[c] =
+          make_float4(va.x + alpha * vb.x, va.y + alpha * vb.y,
+                      va.z + alpha * vb.z, va.w + alpha * vb.w);
+    }
+  }
+}
+
+template <bool Sub, bool AContig, bool BContig>
+__global__ void AddSubRowBF16Vec8Kernel(
+    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out,
+    uint32_t total_vecs, float alpha, PtFastDivmod32 cols_div, BinaryFastOuterDesc outer) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < outer.ndim; ++d) {
+      uint32_t coord;
+      rem = outer.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * outer.out_strides[d];
+      oa += static_cast<int64_t>(coord) * outer.a_strides[d];
+      ob += static_cast<int64_t>(coord) * outer.b_strides[d];
+    }
+    uint4 vo;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    if constexpr (AContig && BContig) {
+      const uint4 va = reinterpret_cast<const uint4*>(a + oa)[c];
+      const uint4 vb = reinterpret_cast<const uint4*>(b + ob)[c];
+      const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+      const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fa = __bfloat1622float2(pa[k]);
+        const float2 fb = __bfloat1622float2(pb[k]);
+        const float r0 = Sub ? (fa.x - alpha * fb.x) : (fa.x + alpha * fb.x);
+        const float r1 = Sub ? (fa.y - alpha * fb.y) : (fa.y + alpha * fb.y);
+        po[k] = __float22bfloat162_rn(make_float2(r0, r1));
+      }
+    } else if constexpr (AContig && !BContig) {
+      const uint4 va = reinterpret_cast<const uint4*>(a + oa)[c];
+      const float sb = alpha * __bfloat162float(b[ob]);
+      const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fa = __bfloat1622float2(pa[k]);
+        const float r0 = Sub ? (fa.x - sb) : (fa.x + sb);
+        const float r1 = Sub ? (fa.y - sb) : (fa.y + sb);
+        po[k] = __float22bfloat162_rn(make_float2(r0, r1));
+      }
+    } else {
+      const float sa = __bfloat162float(a[oa]);
+      const uint4 vb = reinterpret_cast<const uint4*>(b + ob)[c];
+      const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&vb);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 fb = __bfloat1622float2(pb[k]);
+        const float r0 = Sub ? (sa - alpha * fb.x) : (sa + alpha * fb.x);
+        const float r1 = Sub ? (sa - alpha * fb.y) : (sa + alpha * fb.y);
+        po[k] = __float22bfloat162_rn(make_float2(r0, r1));
+      }
+    }
+    reinterpret_cast<uint4*>(out + oo)[c] = vo;
+  }
+}
+
+template <typename T, bool Sub>
+__global__ void AddSubFloatFast32Kernel(
+    const T* __restrict__ a, const T* __restrict__ b, T* __restrict__ out,
+    uint32_t n, float alpha, BinaryFastOuterDesc desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+    uint32_t rem = i;
+    int64_t oo = 0, oa = 0, ob = 0;
+    for (int d = 0; d < desc.ndim; ++d) {
+      uint32_t coord;
+      rem = desc.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * desc.out_strides[d];
+      oa += static_cast<int64_t>(coord) * desc.a_strides[d];
+      ob += static_cast<int64_t>(coord) * desc.b_strides[d];
+    }
+    const float va = ToF32(a[oa]);
+    const float vb = ToF32(b[ob]);
+    out[oo] = FromF32<T>(Sub ? (va - alpha * vb) : (va + alpha * vb));
+  }
+}
+
+template <typename T, bool Sub>
+void LaunchAddSubFloatFast(
+    const void* pa, const void* pb, void* pout,
+    int64_t n, float alpha, bool flat, const BinaryLayout& layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  if (flat) {
+    if constexpr (std::is_same_v<T, float>) {
+      if (((reinterpret_cast<uintptr_t>(pa) | reinterpret_cast<uintptr_t>(pb) |
+            reinterpret_cast<uintptr_t>(pout)) & 15u) == 0 && n >= 4) {
+        const int64_t nv = (n + 3) >> 2;
+        const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+        AddSubFlatF32Vec4Kernel<Sub><<<vb, threads, 0, stream>>>(
+            static_cast<const float*>(pa), static_cast<const float*>(pb),
+            static_cast<float*>(pout), n, alpha);
+        return;
+      }
+    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (((reinterpret_cast<uintptr_t>(pa) | reinterpret_cast<uintptr_t>(pb) |
+            reinterpret_cast<uintptr_t>(pout)) & 15u) == 0 && n >= 8) {
+        const int64_t nv = (n + 7) >> 3;
+        const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+        AddSubFlatBF16Vec8Kernel<Sub><<<vb, threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(pa), static_cast<const __nv_bfloat16*>(pb),
+            static_cast<__nv_bfloat16*>(pout), n, alpha);
+        return;
+      }
+    }
+    const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
+    AddSubFloatKernel<T, Sub, true><<<blocks, threads, 0, stream>>>(
+        static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(pout), n, alpha, layout);
+    return;
+  }
+
+  // Vectorized inner-contiguous / broadcast path (FP32 float4 / BF16 uint4)
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __nv_bfloat16>) {
+    constexpr int64_t vec = 16 / static_cast<int64_t>(sizeof(T));
+    const int64_t s0 = layout.sizes[0];
+    const int64_t os0 = layout.out_strides[0];
+    const int64_t as0 = layout.a_strides[0];
+    const int64_t bs0 = layout.b_strides[0];
+    const int64_t total_vecs = n / vec;
+    if (os0 == 1 && (as0 == 1 || as0 == 0) && (bs0 == 1 || bs0 == 0) && (as0 == 1 || bs0 == 1) &&
+        (s0 % vec == 0) && total_vecs <= INT32_MAX && (s0 / vec) <= INT32_MAX &&
+        ((reinterpret_cast<uintptr_t>(pout) & 15u) == 0) &&
+        (as0 == 0 || (reinterpret_cast<uintptr_t>(pa) & 15u) == 0) &&
+        (bs0 == 0 || (reinterpret_cast<uintptr_t>(pb) & 15u) == 0)) {
+      bool aligned = true;
+      for (int d = 1; d < layout.ndim && aligned; ++d) {
+        if (layout.sizes[d] > INT32_MAX || (layout.out_strides[d] % vec) != 0) aligned = false;
+        if (as0 == 1 && (layout.a_strides[d] % vec) != 0) aligned = false;
+        if (bs0 == 1 && (layout.b_strides[d] % vec) != 0) aligned = false;
+      }
+      if (aligned) {
+        BinaryFastOuterDesc outer{};
+        outer.ndim = layout.ndim - 1;
+        for (int d = 1; d < layout.ndim; ++d) {
+          outer.div[d - 1] = PtFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+          outer.out_strides[d - 1] = layout.out_strides[d];
+          outer.a_strides[d - 1] = layout.a_strides[d];
+          outer.b_strides[d - 1] = layout.b_strides[d];
+        }
+        const int vb = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+        const auto cdiv = PtFastDivmod32::Make(static_cast<uint32_t>(s0 / vec));
+        if constexpr (std::is_same_v<T, float>) {
+          const auto* a = static_cast<const float*>(pa);
+          const auto* b = static_cast<const float*>(pb);
+          auto* o = static_cast<float*>(pout);
+          if (as0 == 1 && bs0 == 1) AddSubRowF32Vec4Kernel<Sub, true, true><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+          else if (as0 == 1) AddSubRowF32Vec4Kernel<Sub, true, false><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+          else AddSubRowF32Vec4Kernel<Sub, false, true><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+        } else {
+          const auto* a = static_cast<const __nv_bfloat16*>(pa);
+          const auto* b = static_cast<const __nv_bfloat16*>(pb);
+          auto* o = static_cast<__nv_bfloat16*>(pout);
+          if (as0 == 1 && bs0 == 1) AddSubRowBF16Vec8Kernel<Sub, true, true><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+          else if (as0 == 1) AddSubRowBF16Vec8Kernel<Sub, true, false><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+          else AddSubRowBF16Vec8Kernel<Sub, false, true><<<vb, threads, 0, stream>>>(a, b, o, static_cast<uint32_t>(total_vecs), alpha, cdiv, outer);
+        }
+        return;
+      }
+    }
+  }
+
+  // Fast 32-bit divmod strided fallback
+  const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
+  bool fits32 = (n <= INT32_MAX);
+  for (int d = 0; d < layout.ndim && fits32; ++d) {
+    if (layout.sizes[d] > INT32_MAX) fits32 = false;
+  }
+  if (fits32) {
+    BinaryFastOuterDesc fdesc{};
+    fdesc.ndim = layout.ndim;
+    for (int d = 0; d < layout.ndim; ++d) {
+      fdesc.div[d] = PtFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+      fdesc.out_strides[d] = layout.out_strides[d];
+      fdesc.a_strides[d] = layout.a_strides[d];
+      fdesc.b_strides[d] = layout.b_strides[d];
+    }
+    AddSubFloatFast32Kernel<T, Sub><<<blocks, threads, 0, stream>>>(
+        static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(pout),
+        static_cast<uint32_t>(n), alpha, fdesc);
+    return;
+  }
+  AddSubFloatKernel<T, Sub, false><<<blocks, threads, 0, stream>>>(
+      static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(pout), n, alpha, layout);
+}
+
+__device__ __forceinline__ float SiluBwdScalar(float g, float x) {
+  const float s = 1.0f / (1.0f + expf(-x));
+  return g * s * (1.0f + x * (1.0f - s));
+}
+
+__global__ void SiluBackwardFlatBF16Vec8Kernel(
+    const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out, int64_t n) {
+  const int64_t n8 = n >> 3;
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const uint4* __restrict__ g8 = reinterpret_cast<const uint4*>(g);
+  const uint4* __restrict__ x8 = reinterpret_cast<const uint4*>(x);
+  uint4* __restrict__ o8 = reinterpret_cast<uint4*>(out);
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += step) {
+    const uint4 vg = g8[i];
+    const uint4 vx = x8[i];
+    uint4 vo;
+    const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&vg);
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 fg = __bfloat1622float2(pg[k]);
+      const float2 fx = __bfloat1622float2(px[k]);
+      po[k] = __float22bfloat162_rn(make_float2(SiluBwdScalar(fg.x, fx.x), SiluBwdScalar(fg.y, fx.y)));
+    }
+    o8[i] = vo;
+  }
+  const int64_t tail = n8 << 3;
+  for (int64_t i = tail + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    out[i] = __float2bfloat16(SiluBwdScalar(__bfloat162float(g[i]), __bfloat162float(x[i])));
+  }
+}
+
+__global__ void SiluBackwardRowBF16Vec4Kernel(
+    const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out, uint32_t total_vecs,
+    PtFastDivmod32 cols_div, BinaryFastOuterDesc outer) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_vecs; i += step) {
+    uint32_t c;
+    uint32_t rem = cols_div.DivMod(i, c);
+    int64_t oo = 0, og = 0, ox = 0;
+    for (int d = 0; d < outer.ndim; ++d) {
+      uint32_t coord;
+      rem = outer.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * outer.out_strides[d];
+      og += static_cast<int64_t>(coord) * outer.a_strides[d];
+      ox += static_cast<int64_t>(coord) * outer.b_strides[d];
+    }
+    const uint2 vg = reinterpret_cast<const uint2*>(g + og)[c];
+    const uint2 vx = reinterpret_cast<const uint2*>(x + ox)[c];
+    uint2 vo;
+    const __nv_bfloat162* pg = reinterpret_cast<const __nv_bfloat162*>(&vg);
+    const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const float2 fg = __bfloat1622float2(pg[k]);
+      const float2 fx = __bfloat1622float2(px[k]);
+      po[k] = __float22bfloat162_rn(make_float2(SiluBwdScalar(fg.x, fx.x), SiluBwdScalar(fg.y, fx.y)));
+    }
+    reinterpret_cast<uint2*>(out + oo)[c] = vo;
+  }
+}
+
+template <typename T>
+__global__ void SiluBackwardFast32Kernel(
+    const T* __restrict__ g, const T* __restrict__ x, T* __restrict__ out,
+    uint32_t n, BinaryFastOuterDesc desc) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+    uint32_t rem = i;
+    int64_t oo = 0, og = 0, ox = 0;
+    for (int d = 0; d < desc.ndim; ++d) {
+      uint32_t coord;
+      rem = desc.div[d].DivMod(rem, coord);
+      oo += static_cast<int64_t>(coord) * desc.out_strides[d];
+      og += static_cast<int64_t>(coord) * desc.a_strides[d];
+      ox += static_cast<int64_t>(coord) * desc.b_strides[d];
+    }
+    out[oo] = FromF32<T>(SiluBwdScalar(ToF32(g[og]), ToF32(x[ox])));
   }
 }
 
@@ -284,10 +686,7 @@ at::Tensor TryAddSubImpl(const at::Tensor& left_in, const at::Tensor& right_in, 
           static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(output.mutable_data_ptr()), n, a_val, layout);
     } else {
       const float a_val = alpha.toFloat();
-      if (flat) AddSubFloatKernel<T, Sub, true><<<blocks, threads, 0, stream>>>(
-          static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(output.mutable_data_ptr()), n, a_val, layout);
-      else AddSubFloatKernel<T, Sub, false><<<blocks, threads, 0, stream>>>(
-          static_cast<const T*>(pa), static_cast<const T*>(pb), static_cast<T*>(output.mutable_data_ptr()), n, a_val, layout);
+      LaunchAddSubFloatFast<T, Sub>(pa, pb, output.mutable_data_ptr(), n, a_val, flat, layout, stream);
     }
   };
   switch (dtype) {
@@ -440,10 +839,73 @@ at::Tensor TrySiluBackward(const at::Tensor& grad_output, const at::Tensor& self
   const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
   auto launch = [&](auto dummy_t) {
     using T = decltype(dummy_t);
-    if (flat) SiluBackwardKernel<T, true><<<blocks, threads, 0, stream>>>(
-        static_cast<const T*>(pg), static_cast<const T*>(px), static_cast<T*>(output.mutable_data_ptr()), n, layout);
-    else SiluBackwardKernel<T, false><<<blocks, threads, 0, stream>>>(
-        static_cast<const T*>(pg), static_cast<const T*>(px), static_cast<T*>(output.mutable_data_ptr()), n, layout);
+    if (flat) {
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (((reinterpret_cast<uintptr_t>(pg) | reinterpret_cast<uintptr_t>(px) |
+              reinterpret_cast<uintptr_t>(output.mutable_data_ptr())) & 15u) == 0 && n >= 8) {
+          const int64_t nv = (n + 7) >> 3;
+          const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+          SiluBackwardFlatBF16Vec8Kernel<<<vb, threads, 0, stream>>>(
+              static_cast<const __nv_bfloat16*>(pg), static_cast<const __nv_bfloat16*>(px),
+              static_cast<__nv_bfloat16*>(output.mutable_data_ptr()), n);
+          return;
+        }
+      }
+      SiluBackwardKernel<T, true><<<blocks, threads, 0, stream>>>(
+          static_cast<const T*>(pg), static_cast<const T*>(px), static_cast<T*>(output.mutable_data_ptr()), n, layout);
+    } else {
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const int64_t s0 = layout.sizes[0];
+        const int64_t total_vecs = n >> 2;
+        if (layout.out_strides[0] == 1 && layout.a_strides[0] == 1 && layout.b_strides[0] == 1 &&
+            (s0 & 3) == 0 && total_vecs <= INT32_MAX && (s0 >> 2) <= INT32_MAX &&
+            ((reinterpret_cast<uintptr_t>(output.mutable_data_ptr()) |
+              reinterpret_cast<uintptr_t>(pg) | reinterpret_cast<uintptr_t>(px)) & 7u) == 0) {
+          bool ok = true;
+          for (int d = 1; d < layout.ndim && ok; ++d) {
+            if (layout.sizes[d] > INT32_MAX || (layout.out_strides[d] & 3) != 0 ||
+                (layout.a_strides[d] & 3) != 0 || (layout.b_strides[d] & 3) != 0) ok = false;
+          }
+          if (ok) {
+            BinaryFastOuterDesc outer{};
+            outer.ndim = layout.ndim - 1;
+            for (int d = 1; d < layout.ndim; ++d) {
+              outer.div[d - 1] = PtFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+              outer.out_strides[d - 1] = layout.out_strides[d];
+              outer.a_strides[d - 1] = layout.a_strides[d];
+              outer.b_strides[d - 1] = layout.b_strides[d];
+            }
+            const int vb = static_cast<int>(std::min<int64_t>((total_vecs + threads - 1) / threads, 65535));
+            SiluBackwardRowBF16Vec4Kernel<<<vb, threads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(pg), static_cast<const __nv_bfloat16*>(px),
+                static_cast<__nv_bfloat16*>(output.mutable_data_ptr()),
+                static_cast<uint32_t>(total_vecs),
+                PtFastDivmod32::Make(static_cast<uint32_t>(s0 >> 2)), outer);
+            return;
+          }
+        }
+      }
+      bool fits32 = (n <= INT32_MAX);
+      for (int d = 0; d < layout.ndim && fits32; ++d) {
+        if (layout.sizes[d] > INT32_MAX) fits32 = false;
+      }
+      if (fits32) {
+        BinaryFastOuterDesc fdesc{};
+        fdesc.ndim = layout.ndim;
+        for (int d = 0; d < layout.ndim; ++d) {
+          fdesc.div[d] = PtFastDivmod32::Make(static_cast<uint32_t>(layout.sizes[d]));
+          fdesc.out_strides[d] = layout.out_strides[d];
+          fdesc.a_strides[d] = layout.a_strides[d];
+          fdesc.b_strides[d] = layout.b_strides[d];
+        }
+        SiluBackwardFast32Kernel<T><<<blocks, threads, 0, stream>>>(
+            static_cast<const T*>(pg), static_cast<const T*>(px),
+            static_cast<T*>(output.mutable_data_ptr()), static_cast<uint32_t>(n), fdesc);
+        return;
+      }
+      SiluBackwardKernel<T, false><<<blocks, threads, 0, stream>>>(
+          static_cast<const T*>(pg), static_cast<const T*>(px), static_cast<T*>(output.mutable_data_ptr()), n, layout);
+    }
   };
   switch (dtype) {
     case at::kFloat:    launch(float{}); break;
@@ -987,12 +1449,13 @@ bool TryAddInplace(at::Tensor& self, const at::Tensor& other_in, const c10::Scal
       self.is_non_overlapping_and_dense() && other.is_non_overlapping_and_dense() &&
       self.strides().equals(other.strides())) {
     const float a = alpha.toFloat();
+    BinaryLayout empty_layout{};
     if (dt == at::kFloat) {
-      FlatAddInplaceKernel<float><<<blocks, threads, 0, stream>>>(
-          static_cast<float*>(self.mutable_data_ptr()), static_cast<const float*>(other.const_data_ptr()), n, a);
+      LaunchAddSubFloatFast<float, false>(
+          self.const_data_ptr(), other.const_data_ptr(), self.mutable_data_ptr(), n, a, true, empty_layout, stream);
     } else if (dt == at::kBFloat16) {
-      FlatAddInplaceKernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
-          static_cast<__nv_bfloat16*>(self.mutable_data_ptr()), static_cast<const __nv_bfloat16*>(other.const_data_ptr()), n, a);
+      LaunchAddSubFloatFast<__nv_bfloat16, false>(
+          self.const_data_ptr(), other.const_data_ptr(), self.mutable_data_ptr(), n, a, true, empty_layout, stream);
     } else {
       FlatAddInplaceKernel<__half><<<blocks, threads, 0, stream>>>(
           static_cast<__half*>(self.mutable_data_ptr()), static_cast<const __half*>(other.const_data_ptr()), n, a);
@@ -1022,11 +1485,9 @@ bool TryAddInplace(at::Tensor& self, const at::Tensor& other_in, const c10::Scal
   if (is_flt) {
     const float a = alpha.toFloat();
     if (dt == at::kFloat) {
-      if (flat) AddSubFloatKernel<float, false, true><<<blocks, threads, 0, stream>>>(static_cast<const float*>(pa), static_cast<const float*>(pb), static_cast<float*>(pout), n, a, layout);
-      else AddSubFloatKernel<float, false, false><<<blocks, threads, 0, stream>>>(static_cast<const float*>(pa), static_cast<const float*>(pb), static_cast<float*>(pout), n, a, layout);
+      LaunchAddSubFloatFast<float, false>(pa, pb, pout, n, a, flat, layout, stream);
     } else if (dt == at::kBFloat16) {
-      if (flat) AddSubFloatKernel<__nv_bfloat16, false, true><<<blocks, threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(pa), static_cast<const __nv_bfloat16*>(pb), static_cast<__nv_bfloat16*>(pout), n, a, layout);
-      else AddSubFloatKernel<__nv_bfloat16, false, false><<<blocks, threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(pa), static_cast<const __nv_bfloat16*>(pb), static_cast<__nv_bfloat16*>(pout), n, a, layout);
+      LaunchAddSubFloatFast<__nv_bfloat16, false>(pa, pb, pout, n, a, flat, layout, stream);
     } else {
       if (flat) AddSubFloatKernel<__half, false, true><<<blocks, threads, 0, stream>>>(static_cast<const __half*>(pa), static_cast<const __half*>(pb), static_cast<__half*>(pout), n, a, layout);
       else AddSubFloatKernel<__half, false, false><<<blocks, threads, 0, stream>>>(static_cast<const __half*>(pa), static_cast<const __half*>(pb), static_cast<__half*>(pout), n, a, layout);
@@ -1189,6 +1650,54 @@ bool IsSimpleFloatDense(const at::Tensor& t) {
 }
 
 template <UnaryOp Op>
+__device__ __forceinline__ float ApplyUnaryF32(float v) {
+  if constexpr (Op == UnaryOp::Neg) return -v;
+  else if constexpr (Op == UnaryOp::Relu) return v > 0.0f ? v : 0.0f;
+  else return sqrtf(v);
+}
+
+template <UnaryOp Op>
+__global__ void FlatUnaryF32Vec4Kernel(const float* __restrict__ in, float* __restrict__ out, int64_t n) {
+  const int64_t n4 = n >> 2;
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const float4* __restrict__ i4 = reinterpret_cast<const float4*>(in);
+  float4* __restrict__ o4 = reinterpret_cast<float4*>(out);
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += step) {
+    const float4 v = i4[i];
+    o4[i] = make_float4(ApplyUnaryF32<Op>(v.x), ApplyUnaryF32<Op>(v.y),
+                        ApplyUnaryF32<Op>(v.z), ApplyUnaryF32<Op>(v.w));
+  }
+  const int64_t tail = n4 << 2;
+  for (int64_t i = tail + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    out[i] = ApplyUnaryF32<Op>(in[i]);
+  }
+}
+
+template <UnaryOp Op>
+__global__ void FlatUnaryBF16Vec8Kernel(const __nv_bfloat16* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
+  const int64_t n8 = n >> 3;
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const uint4* __restrict__ i8 = reinterpret_cast<const uint4*>(in);
+  uint4* __restrict__ o8 = reinterpret_cast<uint4*>(out);
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n8; i += step) {
+    const uint4 v = i8[i];
+    uint4 vo;
+    const __nv_bfloat162* pi = reinterpret_cast<const __nv_bfloat162*>(&v);
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const float2 f = __bfloat1622float2(pi[k]);
+      po[k] = __float22bfloat162_rn(make_float2(ApplyUnaryF32<Op>(f.x), ApplyUnaryF32<Op>(f.y)));
+    }
+    o8[i] = vo;
+  }
+  const int64_t tail = n8 << 3;
+  for (int64_t i = tail + int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
+    out[i] = __float2bfloat16(ApplyUnaryF32<Op>(__bfloat162float(in[i])));
+  }
+}
+
+template <UnaryOp Op>
 at::Tensor RunSimpleUnary(const at::Tensor& self) {
   if (!self.defined() || !self.device().is_privateuseone() || self.layout() != at::kStrided ||
       self.is_neg() || self.has_names()) return {};
@@ -1203,11 +1712,27 @@ at::Tensor RunSimpleUnary(const at::Tensor& self) {
   constexpr int threads = 256;
   const int blocks = static_cast<int>(std::min<int64_t>((n + threads - 1) / threads, 65535));
   if (dt == at::kFloat) {
-    FlatUnaryKernel<float, Op><<<blocks, threads, 0, stream>>>(
-        static_cast<const float*>(x.const_data_ptr()), static_cast<float*>(out.mutable_data_ptr()), n);
+    if (((reinterpret_cast<uintptr_t>(x.const_data_ptr()) |
+          reinterpret_cast<uintptr_t>(out.mutable_data_ptr())) & 15u) == 0 && n >= 4) {
+      const int64_t nv = (n + 3) >> 2;
+      const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+      FlatUnaryF32Vec4Kernel<Op><<<vb, threads, 0, stream>>>(
+          static_cast<const float*>(x.const_data_ptr()), static_cast<float*>(out.mutable_data_ptr()), n);
+    } else {
+      FlatUnaryKernel<float, Op><<<blocks, threads, 0, stream>>>(
+          static_cast<const float*>(x.const_data_ptr()), static_cast<float*>(out.mutable_data_ptr()), n);
+    }
   } else if (dt == at::kBFloat16) {
-    FlatUnaryKernel<__nv_bfloat16, Op><<<blocks, threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.const_data_ptr()), static_cast<__nv_bfloat16*>(out.mutable_data_ptr()), n);
+    if (((reinterpret_cast<uintptr_t>(x.const_data_ptr()) |
+          reinterpret_cast<uintptr_t>(out.mutable_data_ptr())) & 15u) == 0 && n >= 8) {
+      const int64_t nv = (n + 7) >> 3;
+      const int vb = static_cast<int>(std::min<int64_t>((nv + threads - 1) / threads, 65535));
+      FlatUnaryBF16Vec8Kernel<Op><<<vb, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x.const_data_ptr()), static_cast<__nv_bfloat16*>(out.mutable_data_ptr()), n);
+    } else {
+      FlatUnaryKernel<__nv_bfloat16, Op><<<blocks, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x.const_data_ptr()), static_cast<__nv_bfloat16*>(out.mutable_data_ptr()), n);
+    }
   } else {
     FlatUnaryKernel<__half, Op><<<blocks, threads, 0, stream>>>(
         static_cast<const __half*>(x.const_data_ptr()), static_cast<__half*>(out.mutable_data_ptr()), n);
@@ -1983,6 +2508,96 @@ __global__ void SumNonInnerI64Kernel(
   }
 }
 
+__global__ void SumNonInnerF32Vec4Kernel(
+    const float4* __restrict__ in, float4* __restrict__ out,
+    int64_t outer, int64_t reduce_len, int64_t inner4, float scale) {
+  const int64_t total = outer * inner4;
+  const int64_t idx0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t ri = reduce_len * inner4;
+  for (int64_t pos = idx0; pos < total; pos += step) {
+    const int64_t o = pos / inner4;
+    const int64_t i = pos - o * inner4;
+    const float4* base = in + o * ri + i;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int64_t r = 0; r < reduce_len; ++r) {
+      const float4 v = base[r * inner4];
+      a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+    }
+    out[pos] = make_float4(a0 * scale, a1 * scale, a2 * scale, a3 * scale);
+  }
+}
+
+__global__ void SumNonInnerSplitKF32Vec4Stage1(
+    const float4* __restrict__ in, float4* __restrict__ partial,
+    int64_t outer, int64_t reduce_len, int64_t inner4, int64_t split_k) {
+  const int64_t m4 = outer * inner4;
+  const int64_t sk = blockIdx.y;
+  const int64_t r_start = (reduce_len * sk) / split_k;
+  const int64_t r_end = (reduce_len * (sk + 1)) / split_k;
+  const int64_t ri = reduce_len * inner4;
+  const int64_t pos0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t pos = pos0; pos < m4; pos += step) {
+    const int64_t o = pos / inner4;
+    const int64_t i = pos - o * inner4;
+    const float4* base = in + o * ri + i;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int64_t r = r_start; r < r_end; ++r) {
+      const float4 v = base[r * inner4];
+      a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+    }
+    partial[sk * m4 + pos] = make_float4(a0, a1, a2, a3);
+  }
+}
+
+__global__ void SumNonInnerSplitKF32Vec4Stage2(
+    const float4* __restrict__ partial, float4* __restrict__ out,
+    int64_t m4, int64_t split_k, float scale) {
+  const int64_t pos0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t pos = pos0; pos < m4; pos += step) {
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int64_t sk = 0; sk < split_k; ++sk) {
+      const float4 v = partial[sk * m4 + pos];
+      a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+    }
+    out[pos] = make_float4(a0 * scale, a1 * scale, a2 * scale, a3 * scale);
+  }
+}
+
+__global__ void SumNonInnerBF16Vec8Kernel(
+    const uint4* __restrict__ in, uint4* __restrict__ out,
+    int64_t outer, int64_t reduce_len, int64_t inner8, float scale) {
+  const int64_t total = outer * inner8;
+  const int64_t idx0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t ri = reduce_len * inner8;
+  for (int64_t pos = idx0; pos < total; pos += step) {
+    const int64_t o = pos / inner8;
+    const int64_t i = pos - o * inner8;
+    const uint4* base = in + o * ri + i;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int64_t r = 0; r < reduce_len; ++r) {
+      const uint4 v = base[r * inner8];
+      const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(p[k]);
+        acc[2 * k] += f.x;
+        acc[2 * k + 1] += f.y;
+      }
+    }
+    uint4 vo;
+    __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      po[k] = __float22bfloat162_rn(make_float2(acc[2 * k] * scale, acc[2 * k + 1] * scale));
+    }
+    out[pos] = vo;
+  }
+}
+
 template <typename InT, typename OutT>
 static void LaunchSumFloat(
     const InT* in_ptr, OutT* out_ptr, int64_t outer, int64_t reduce_len, int64_t inner,
@@ -2002,18 +2617,55 @@ static void LaunchSumFloat(
     SumInnerFloatKernel<InT, OutT><<<blocks, t, 0, stream>>>(in_ptr, out_ptr, outer, reduce_len, scale);
   } else {
     const int64_t m = outer * inner;
-    if (m < 8192 && reduce_len >= 128) {
-      const int64_t split_k = std::min<int64_t>(32, std::max<int64_t>(2, reduce_len / 32));
+    if constexpr (std::is_same_v<InT, float> && std::is_same_v<OutT, float>) {
+      if ((inner & 3) == 0 &&
+          ((reinterpret_cast<uintptr_t>(in_ptr) | reinterpret_cast<uintptr_t>(out_ptr)) & 15u) == 0) {
+        const int64_t inner4 = inner >> 2;
+        const int64_t m4 = outer * inner4;
+        const int bx4 = static_cast<int>(std::min<int64_t>((m4 + threads - 1) / threads, 65535));
+        if (bx4 < 528 && reduce_len >= 64) {
+          const int64_t target_sk = (528 + bx4 - 1) / std::max(1, bx4);
+          const int64_t split_k = std::min<int64_t>(32, std::max<int64_t>(2, std::min<int64_t>(target_sk, reduce_len / 32)));
+          auto partial = at::empty({split_k, m}, f32_opts);
+          dim3 grid(bx4, static_cast<unsigned int>(split_k));
+          SumNonInnerSplitKF32Vec4Stage1<<<grid, threads, 0, stream>>>(
+              reinterpret_cast<const float4*>(in_ptr),
+              reinterpret_cast<float4*>(partial.mutable_data_ptr()),
+              outer, reduce_len, inner4, split_k);
+          SumNonInnerSplitKF32Vec4Stage2<<<bx4, threads, 0, stream>>>(
+              reinterpret_cast<const float4*>(partial.const_data_ptr()),
+              reinterpret_cast<float4*>(out_ptr), m4, split_k, scale);
+          return;
+        }
+        SumNonInnerF32Vec4Kernel<<<bx4, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(in_ptr),
+            reinterpret_cast<float4*>(out_ptr), outer, reduce_len, inner4, scale);
+        return;
+      }
+    } else if constexpr (std::is_same_v<InT, __nv_bfloat16> && std::is_same_v<OutT, __nv_bfloat16>) {
+      if ((inner & 7) == 0 && reduce_len < 64 &&
+          ((reinterpret_cast<uintptr_t>(in_ptr) | reinterpret_cast<uintptr_t>(out_ptr)) & 15u) == 0) {
+        const int64_t inner8 = inner >> 3;
+        const int64_t m8 = outer * inner8;
+        const int bx8 = static_cast<int>(std::min<int64_t>((m8 + threads - 1) / threads, 65535));
+        SumNonInnerBF16Vec8Kernel<<<bx8, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(in_ptr),
+            reinterpret_cast<uint4*>(out_ptr), outer, reduce_len, inner8, scale);
+        return;
+      }
+    }
+    const int bx = static_cast<int>(std::min<int64_t>((m + threads - 1) / threads, 65535));
+    if (bx < 256 && reduce_len >= 64) {
+      const int64_t target_sk = (528 + bx - 1) / std::max(1, bx);
+      const int64_t split_k = std::min<int64_t>(32, std::max<int64_t>(2, std::min<int64_t>(target_sk, reduce_len / 32)));
       auto partial = at::empty({split_k, m}, f32_opts);
-      const int bx = static_cast<int>(std::min<int64_t>((m + threads - 1) / threads, 65535));
       dim3 grid(bx, static_cast<unsigned int>(split_k));
       SumNonInnerSplitKFloatStage1<InT><<<grid, threads, 0, stream>>>(
           in_ptr, static_cast<float*>(partial.mutable_data_ptr()), outer, reduce_len, inner, split_k);
       SumNonInnerSplitKFloatStage2<OutT><<<bx, threads, 0, stream>>>(
           static_cast<const float*>(partial.const_data_ptr()), out_ptr, m, split_k, scale);
     } else {
-      const int blocks = static_cast<int>(std::min<int64_t>((m + threads - 1) / threads, 65535));
-      SumNonInnerFloatKernel<InT, OutT><<<blocks, threads, 0, stream>>>(in_ptr, out_ptr, outer, reduce_len, inner, scale);
+      SumNonInnerFloatKernel<InT, OutT><<<bx, threads, 0, stream>>>(in_ptr, out_ptr, outer, reduce_len, inner, scale);
     }
   }
 }
@@ -2829,5 +3481,666 @@ at::Tensor TryUnaryMathImpl(const at::Tensor& self) {
 at::Tensor TryRsqrt(const at::Tensor& self) { return TryUnaryMathImpl<0>(self); }
 at::Tensor TryExp(const at::Tensor& self) { return TryUnaryMathImpl<1>(self); }
 at::Tensor TrySigmoid(const at::Tensor& self) { return TryUnaryMathImpl<2>(self); }
+
+
+// ============================================================================
+// Multi-Tensor Batched _foreach_* Native CUDA Kernels (AdamW & clip_grad_norm_)
+// ============================================================================
+namespace {
+
+constexpr int kForeachMax = 64;
+
+struct ForeachBatch {
+  int count;
+  void* p0[kForeachMax];
+  const void* p1[kForeachMax];
+  const void* p2[kForeachMax];
+  int64_t numels[kForeachMax];
+  float scalars[kForeachMax];
+  int block_prefix[kForeachMax + 1];
+};
+
+__device__ __forceinline__ int ForeachFindSlot(const int* prefix, int count, int bx) {
+  int lo = 0;
+  int hi = count - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (bx < prefix[mid + 1]) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+enum class ForeachOp : int {
+  MulScalar = 0,
+  AddScalar = 1,
+  DivScalar = 2,
+  AddList = 3,
+  LerpScalar = 4,
+  AddcmulScalar = 5,
+  AddcdivScalar = 6,
+  SqrtOut = 7,
+  MulDeviceScalar = 8,
+};
+
+template <ForeachOp Op>
+__device__ __forceinline__ float ApplyForeachElem(
+    float a, float b, float c, float s) {
+  if constexpr (Op == ForeachOp::MulScalar || Op == ForeachOp::MulDeviceScalar) {
+    return a * s;
+  } else if constexpr (Op == ForeachOp::AddScalar) {
+    return a + s;
+  } else if constexpr (Op == ForeachOp::DivScalar) {
+    return a / s;
+  } else if constexpr (Op == ForeachOp::AddList) {
+    return a + s * b;
+  } else if constexpr (Op == ForeachOp::LerpScalar) {
+    return (s < 0.5f) ? (a + s * (b - a)) : (b - (b - a) * (1.0f - s));
+  } else if constexpr (Op == ForeachOp::AddcmulScalar) {
+    return a + s * (b * c);
+  } else if constexpr (Op == ForeachOp::AddcdivScalar) {
+    return a + s * (b / c);
+  } else {
+    return sqrtf(b);
+  }
+}
+
+template <ForeachOp Op>
+__global__ void ForeachF32Kernel(ForeachBatch b, const float* dev_scalar_ptr) {
+  const int bx = static_cast<int>(blockIdx.x);
+  const int ti = ForeachFindSlot(b.block_prefix, b.count, bx);
+  const int local_bx = bx - b.block_prefix[ti];
+  const int local_grid = b.block_prefix[ti + 1] - b.block_prefix[ti];
+  const int64_t n = b.numels[ti];
+  const float s = (Op == ForeachOp::MulDeviceScalar) ? (*dev_scalar_ptr) : b.scalars[ti];
+  float* __restrict__ p0 = static_cast<float*>(b.p0[ti]);
+  const float* __restrict__ p1 = static_cast<const float*>(b.p1[ti]);
+  const float* __restrict__ p2 = static_cast<const float*>(b.p2[ti]);
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+  const int64_t step = int64_t(local_grid) * blockDim.x;
+
+  constexpr bool has_p1 = (Op == ForeachOp::AddList || Op == ForeachOp::LerpScalar ||
+                           Op == ForeachOp::AddcmulScalar || Op == ForeachOp::AddcdivScalar ||
+                           Op == ForeachOp::SqrtOut);
+  constexpr bool has_p2 = (Op == ForeachOp::AddcmulScalar || Op == ForeachOp::AddcdivScalar);
+
+  bool aligned = ((reinterpret_cast<uintptr_t>(p0) & 15u) == 0);
+  if constexpr (has_p1) aligned = aligned && ((reinterpret_cast<uintptr_t>(p1) & 15u) == 0);
+  if constexpr (has_p2) aligned = aligned && ((reinterpret_cast<uintptr_t>(p2) & 15u) == 0);
+
+  if (aligned && n >= 4) {
+    const int64_t n4 = n >> 2;
+    float4* __restrict__ v0 = reinterpret_cast<float4*>(p0);
+    const float4* __restrict__ v1 = reinterpret_cast<const float4*>(p1);
+    const float4* __restrict__ v2 = reinterpret_cast<const float4*>(p2);
+    for (int64_t i = tid0; i < n4; i += step) {
+      float4 a = make_float4(0, 0, 0, 0), x = make_float4(0, 0, 0, 0), y = make_float4(0, 0, 0, 0);
+      if constexpr (Op != ForeachOp::SqrtOut) a = v0[i];
+      if constexpr (has_p1) x = v1[i];
+      if constexpr (has_p2) y = v2[i];
+      v0[i] = make_float4(
+          ApplyForeachElem<Op>(a.x, x.x, y.x, s),
+          ApplyForeachElem<Op>(a.y, x.y, y.y, s),
+          ApplyForeachElem<Op>(a.z, x.z, y.z, s),
+          ApplyForeachElem<Op>(a.w, x.w, y.w, s));
+    }
+    const int64_t tail = n4 << 2;
+    for (int64_t i = tail + tid0; i < n; i += step) {
+      float a = (Op != ForeachOp::SqrtOut) ? p0[i] : 0.0f;
+      float x = has_p1 ? p1[i] : 0.0f;
+      float y = has_p2 ? p2[i] : 0.0f;
+      p0[i] = ApplyForeachElem<Op>(a, x, y, s);
+    }
+  } else {
+    for (int64_t i = tid0; i < n; i += step) {
+      float a = (Op != ForeachOp::SqrtOut) ? p0[i] : 0.0f;
+      float x = has_p1 ? p1[i] : 0.0f;
+      float y = has_p2 ? p2[i] : 0.0f;
+      p0[i] = ApplyForeachElem<Op>(a, x, y, s);
+    }
+  }
+}
+
+template <ForeachOp Op>
+__global__ void ForeachBF16Kernel(ForeachBatch b, const float* dev_scalar_ptr) {
+  const int bx = static_cast<int>(blockIdx.x);
+  const int ti = ForeachFindSlot(b.block_prefix, b.count, bx);
+  const int local_bx = bx - b.block_prefix[ti];
+  const int local_grid = b.block_prefix[ti + 1] - b.block_prefix[ti];
+  const int64_t n = b.numels[ti];
+  const float s = (Op == ForeachOp::MulDeviceScalar) ? (*dev_scalar_ptr) : b.scalars[ti];
+  __nv_bfloat16* __restrict__ p0 = static_cast<__nv_bfloat16*>(b.p0[ti]);
+  const __nv_bfloat16* __restrict__ p1 = static_cast<const __nv_bfloat16*>(b.p1[ti]);
+  const __nv_bfloat16* __restrict__ p2 = static_cast<const __nv_bfloat16*>(b.p2[ti]);
+  const int64_t tid0 = int64_t(local_bx) * blockDim.x + threadIdx.x;
+  const int64_t step = int64_t(local_grid) * blockDim.x;
+
+  constexpr bool has_p1 = (Op == ForeachOp::AddList || Op == ForeachOp::LerpScalar ||
+                           Op == ForeachOp::AddcmulScalar || Op == ForeachOp::AddcdivScalar ||
+                           Op == ForeachOp::SqrtOut);
+  constexpr bool has_p2 = (Op == ForeachOp::AddcmulScalar || Op == ForeachOp::AddcdivScalar);
+
+  bool aligned = ((reinterpret_cast<uintptr_t>(p0) & 15u) == 0);
+  if constexpr (has_p1) aligned = aligned && ((reinterpret_cast<uintptr_t>(p1) & 15u) == 0);
+  if constexpr (has_p2) aligned = aligned && ((reinterpret_cast<uintptr_t>(p2) & 15u) == 0);
+
+  if (aligned && n >= 8) {
+    const int64_t n8 = n >> 3;
+    uint4* __restrict__ v0 = reinterpret_cast<uint4*>(p0);
+    const uint4* __restrict__ v1 = reinterpret_cast<const uint4*>(p1);
+    const uint4* __restrict__ v2 = reinterpret_cast<const uint4*>(p2);
+    for (int64_t i = tid0; i < n8; i += step) {
+      uint4 va = make_uint4(0, 0, 0, 0), vx = make_uint4(0, 0, 0, 0), vy = make_uint4(0, 0, 0, 0), vo;
+      if constexpr (Op != ForeachOp::SqrtOut) va = v0[i];
+      if constexpr (has_p1) vx = v1[i];
+      if constexpr (has_p2) vy = v2[i];
+      const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&va);
+      const __nv_bfloat162* px = reinterpret_cast<const __nv_bfloat162*>(&vx);
+      const __nv_bfloat162* py = reinterpret_cast<const __nv_bfloat162*>(&vy);
+      __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(&vo);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 fa = (Op != ForeachOp::SqrtOut) ? __bfloat1622float2(pa[k]) : make_float2(0, 0);
+        float2 fx = has_p1 ? __bfloat1622float2(px[k]) : make_float2(0, 0);
+        float2 fy = has_p2 ? __bfloat1622float2(py[k]) : make_float2(0, 0);
+        po[k] = __float22bfloat162_rn(make_float2(
+            ApplyForeachElem<Op>(fa.x, fx.x, fy.x, s),
+            ApplyForeachElem<Op>(fa.y, fx.y, fy.y, s)));
+      }
+      v0[i] = vo;
+    }
+    const int64_t tail = n8 << 3;
+    for (int64_t i = tail + tid0; i < n; i += step) {
+      float a = (Op != ForeachOp::SqrtOut) ? __bfloat162float(p0[i]) : 0.0f;
+      float x = has_p1 ? __bfloat162float(p1[i]) : 0.0f;
+      float y = has_p2 ? __bfloat162float(p2[i]) : 0.0f;
+      p0[i] = __float2bfloat16(ApplyForeachElem<Op>(a, x, y, s));
+    }
+  } else {
+    for (int64_t i = tid0; i < n; i += step) {
+      float a = (Op != ForeachOp::SqrtOut) ? __bfloat162float(p0[i]) : 0.0f;
+      float x = has_p1 ? __bfloat162float(p1[i]) : 0.0f;
+      float y = has_p2 ? __bfloat162float(p2[i]) : 0.0f;
+      p0[i] = __float2bfloat16(ApplyForeachElem<Op>(a, x, y, s));
+    }
+  }
+}
+
+template <ForeachOp Op>
+void FlushForeachBatch(ForeachBatch& b, at::ScalarType dt, c10::Device dev,
+                       const float* dev_scalar_ptr) {
+  if (b.count == 0) return;
+  const c10::OptionalDeviceGuard guard(dev);
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(dev.index()));
+  constexpr int threads = 256;
+  const int64_t vec = (dt == at::kBFloat16) ? 8 : 4;
+  b.block_prefix[0] = 0;
+  for (int i = 0; i < b.count; ++i) {
+    const int64_t nv = (b.numels[i] + vec - 1) / vec;
+    const int blks = static_cast<int>(std::min<int64_t>(
+        std::max<int64_t>(1, (nv + threads * 4 - 1) / (threads * 4)), 512));
+    b.block_prefix[i + 1] = b.block_prefix[i] + blks;
+  }
+  const int total_bx = b.block_prefix[b.count];
+  if (dt == at::kFloat) {
+    ForeachF32Kernel<Op><<<total_bx, threads, 0, stream>>>(b, dev_scalar_ptr);
+  } else {
+    ForeachBF16Kernel<Op><<<total_bx, threads, 0, stream>>>(b, dev_scalar_ptr);
+  }
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "NVIDIA Foreach kernel failed: ", cudaGetErrorString(err));
+  b.count = 0;
+}
+
+bool ForeachTensorOk(const at::Tensor& t) {
+  return t.defined() && t.device().is_privateuseone() && t.layout() == at::kStrided &&
+         !t.is_neg() && !t.has_names() && t.is_non_overlapping_and_dense() &&
+         (t.scalar_type() == at::kFloat || t.scalar_type() == at::kBFloat16);
+}
+
+bool ForeachPairOk(const at::Tensor& a, const at::Tensor& b) {
+  return ForeachTensorOk(a) && ForeachTensorOk(b) &&
+         a.device() == b.device() && a.scalar_type() == b.scalar_type() &&
+         a.sizes().equals(b.sizes()) && a.strides().equals(b.strides());
+}
+
+}  // namespace
+
+void TryForeachMulScalarInplace(at::TensorList self, const c10::Scalar& scalar) {
+  if (self.empty()) return;
+  const bool sc_ok = !scalar.isComplex();
+  const float sval = sc_ok ? scalar.toFloat() : 0.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (sc_ok && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).mul_(scalar);
+    }
+  }
+  FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachMulScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
+  TORCH_CHECK(self.size() == scalars.size(), "_foreach_mul_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (!scalars[i].isComplex() && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = scalars[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).mul_(scalars[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::MulScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachMulTensorInplace(at::TensorList self, const at::Tensor& other) {
+  if (self.empty()) return;
+  if (other.dim() == 0 && other.is_cpu()) {
+    TryForeachMulScalarInplace(self, ReadCpuScalarFast(other));
+    return;
+  }
+  if (other.dim() == 0 && other.device().is_privateuseone()) {
+    at::Tensor sc_f32 = (other.scalar_type() == at::kFloat) ? other : other.to(at::kFloat);
+    const float* dptr = sc_f32.const_data_ptr<float>();
+    ForeachBatch batch{};
+    batch.count = 0;
+    at::ScalarType cur_dt = at::ScalarType::Undefined;
+    c10::Device cur_dev(c10::kCPU);
+    for (size_t i = 0; i < self.size(); ++i) {
+      const at::Tensor& t = self[i];
+      if (ForeachTensorOk(t) && t.device() == sc_f32.device() && t.numel() > 0) {
+        if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+          FlushForeachBatch<ForeachOp::MulDeviceScalar>(batch, cur_dt, cur_dev, dptr);
+        }
+        if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+        const int s = batch.count++;
+        batch.p0[s] = t.mutable_data_ptr();
+        batch.numels[s] = t.numel();
+      } else {
+        FlushForeachBatch<ForeachOp::MulDeviceScalar>(batch, cur_dt, cur_dev, dptr);
+        if (t.numel() > 0) const_cast<at::Tensor&>(t).mul_(other);
+      }
+    }
+    FlushForeachBatch<ForeachOp::MulDeviceScalar>(batch, cur_dt, cur_dev, dptr);
+    return;
+  }
+  for (size_t i = 0; i < self.size(); ++i) {
+    const_cast<at::Tensor&>(self[i]).mul_(other);
+  }
+}
+
+void TryForeachAddScalarInplace(at::TensorList self, const c10::Scalar& scalar) {
+  if (self.empty()) return;
+  const bool sc_ok = !scalar.isComplex();
+  const float sval = sc_ok ? scalar.toFloat() : 0.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (sc_ok && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).add_(scalar);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
+  TORCH_CHECK(self.size() == scalars.size(), "_foreach_add_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (!scalars[i].isComplex() && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = scalars[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).add_(scalars[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddListInplace(at::TensorList self, at::TensorList other, const c10::Scalar& alpha) {
+  TORCH_CHECK(self.size() == other.size(), "_foreach_add_.List size mismatch");
+  if (self.empty()) return;
+  const bool sc_ok = !alpha.isComplex();
+  const float sval = sc_ok ? alpha.toFloat() : 1.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    const at::Tensor& o = other[i];
+    if (sc_ok && ForeachPairOk(t, o) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddList>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.p1[s] = o.const_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::AddList>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).add_(o, alpha);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddList>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachDivScalarInplace(at::TensorList self, const c10::Scalar& scalar) {
+  if (self.empty()) return;
+  const bool sc_ok = !scalar.isComplex();
+  const float sval = sc_ok ? scalar.toFloat() : 1.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (sc_ok && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).div_(scalar);
+    }
+  }
+  FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachDivScalarListInplace(at::TensorList self, at::ArrayRef<at::Scalar> scalars) {
+  TORCH_CHECK(self.size() == scalars.size(), "_foreach_div_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (!scalars[i].isComplex() && ForeachTensorOk(t) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = scalars[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).div_(scalars[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::DivScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachLerpScalarInplace(at::TensorList self, at::TensorList tensors1, const c10::Scalar& weight) {
+  TORCH_CHECK(self.size() == tensors1.size(), "_foreach_lerp_.Scalar size mismatch");
+  if (self.empty()) return;
+  const bool sc_ok = !weight.isComplex();
+  const float sval = sc_ok ? weight.toFloat() : 0.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    const at::Tensor& e = tensors1[i];
+    if (sc_ok && ForeachPairOk(t, e) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.p1[s] = e.const_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).lerp_(e, weight);
+    }
+  }
+  FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachLerpScalarListInplace(at::TensorList self, at::TensorList tensors1, at::ArrayRef<at::Scalar> weights) {
+  TORCH_CHECK(self.size() == tensors1.size() && self.size() == weights.size(), "_foreach_lerp_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    const at::Tensor& e = tensors1[i];
+    if (!weights[i].isComplex() && ForeachPairOk(t, e) && t.numel() > 0) {
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = t.mutable_data_ptr();
+      batch.p1[s] = e.const_data_ptr();
+      batch.numels[s] = t.numel();
+      batch.scalars[s] = weights[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (t.numel() > 0) const_cast<at::Tensor&>(t).lerp_(e, weights[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::LerpScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddcmulScalarInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, const c10::Scalar& value) {
+  TORCH_CHECK(self.size() == t1.size() && self.size() == t2.size(), "_foreach_addcmul_.Scalar size mismatch");
+  if (self.empty()) return;
+  const bool sc_ok = !value.isComplex();
+  const float sval = sc_ok ? value.toFloat() : 1.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& a = self[i];
+    const at::Tensor& x = t1[i];
+    const at::Tensor& y = t2[i];
+    if (sc_ok && ForeachPairOk(a, x) && ForeachPairOk(a, y) && a.numel() > 0) {
+      if (batch.count > 0 && (a.scalar_type() != cur_dt || a.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = a.scalar_type(); cur_dev = a.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = a.mutable_data_ptr();
+      batch.p1[s] = x.const_data_ptr();
+      batch.p2[s] = y.const_data_ptr();
+      batch.numels[s] = a.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (a.numel() > 0) const_cast<at::Tensor&>(a).addcmul_(x, y, value);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddcmulScalarListInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, at::ArrayRef<at::Scalar> scalars) {
+  TORCH_CHECK(self.size() == t1.size() && self.size() == t2.size() && self.size() == scalars.size(), "_foreach_addcmul_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& a = self[i];
+    const at::Tensor& x = t1[i];
+    const at::Tensor& y = t2[i];
+    if (!scalars[i].isComplex() && ForeachPairOk(a, x) && ForeachPairOk(a, y) && a.numel() > 0) {
+      if (batch.count > 0 && (a.scalar_type() != cur_dt || a.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = a.scalar_type(); cur_dev = a.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = a.mutable_data_ptr();
+      batch.p1[s] = x.const_data_ptr();
+      batch.p2[s] = y.const_data_ptr();
+      batch.numels[s] = a.numel();
+      batch.scalars[s] = scalars[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (a.numel() > 0) const_cast<at::Tensor&>(a).addcmul_(x, y, scalars[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddcmulScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddcdivScalarInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, const c10::Scalar& value) {
+  TORCH_CHECK(self.size() == t1.size() && self.size() == t2.size(), "_foreach_addcdiv_.Scalar size mismatch");
+  if (self.empty()) return;
+  const bool sc_ok = !value.isComplex();
+  const float sval = sc_ok ? value.toFloat() : 1.0f;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& a = self[i];
+    const at::Tensor& x = t1[i];
+    const at::Tensor& y = t2[i];
+    if (sc_ok && ForeachPairOk(a, x) && ForeachPairOk(a, y) && a.numel() > 0) {
+      if (batch.count > 0 && (a.scalar_type() != cur_dt || a.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = a.scalar_type(); cur_dev = a.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = a.mutable_data_ptr();
+      batch.p1[s] = x.const_data_ptr();
+      batch.p2[s] = y.const_data_ptr();
+      batch.numels[s] = a.numel();
+      batch.scalars[s] = sval;
+    } else {
+      FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (a.numel() > 0) const_cast<at::Tensor&>(a).addcdiv_(x, y, value);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+void TryForeachAddcdivScalarListInplace(at::TensorList self, at::TensorList t1, at::TensorList t2, at::ArrayRef<at::Scalar> scalars) {
+  TORCH_CHECK(self.size() == t1.size() && self.size() == t2.size() && self.size() == scalars.size(), "_foreach_addcdiv_.ScalarList size mismatch");
+  if (self.empty()) return;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& a = self[i];
+    const at::Tensor& x = t1[i];
+    const at::Tensor& y = t2[i];
+    if (!scalars[i].isComplex() && ForeachPairOk(a, x) && ForeachPairOk(a, y) && a.numel() > 0) {
+      if (batch.count > 0 && (a.scalar_type() != cur_dt || a.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = a.scalar_type(); cur_dev = a.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = a.mutable_data_ptr();
+      batch.p1[s] = x.const_data_ptr();
+      batch.p2[s] = y.const_data_ptr();
+      batch.numels[s] = a.numel();
+      batch.scalars[s] = scalars[i].toFloat();
+    } else {
+      FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+      if (a.numel() > 0) const_cast<at::Tensor&>(a).addcdiv_(x, y, scalars[i]);
+    }
+  }
+  FlushForeachBatch<ForeachOp::AddcdivScalar>(batch, cur_dt, cur_dev, nullptr);
+}
+
+std::vector<at::Tensor> TryForeachSqrt(at::TensorList self) {
+  std::vector<at::Tensor> outs;
+  outs.reserve(self.size());
+  if (self.empty()) return outs;
+  ForeachBatch batch{};
+  batch.count = 0;
+  at::ScalarType cur_dt = at::ScalarType::Undefined;
+  c10::Device cur_dev(c10::kCPU);
+  for (size_t i = 0; i < self.size(); ++i) {
+    const at::Tensor& t = self[i];
+    if (ForeachTensorOk(t) && t.numel() > 0) {
+      auto out = at::empty_strided(t.sizes(), t.strides(), t.options());
+      outs.push_back(out);
+      if (batch.count > 0 && (t.scalar_type() != cur_dt || t.device() != cur_dev || batch.count == kForeachMax)) {
+        FlushForeachBatch<ForeachOp::SqrtOut>(batch, cur_dt, cur_dev, nullptr);
+      }
+      if (batch.count == 0) { cur_dt = t.scalar_type(); cur_dev = t.device(); }
+      const int s = batch.count++;
+      batch.p0[s] = out.mutable_data_ptr();
+      batch.p1[s] = t.const_data_ptr();
+      batch.numels[s] = t.numel();
+    } else {
+      FlushForeachBatch<ForeachOp::SqrtOut>(batch, cur_dt, cur_dev, nullptr);
+      outs.push_back(t.sqrt());
+    }
+  }
+  FlushForeachBatch<ForeachOp::SqrtOut>(batch, cur_dt, cur_dev, nullptr);
+  return outs;
+}
 
 }  // namespace flagos::nvidia
