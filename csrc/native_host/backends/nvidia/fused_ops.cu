@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include <vector>
 
 namespace flagos::nvidia {
 namespace {
@@ -1176,6 +1177,645 @@ std::tuple<at::Tensor, at::Tensor> FusedSiluMulBwd(
   auto err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "FusedSiluMulBwd failed: ", cudaGetErrorString(err));
   return {dgate, dup};
+}
+
+
+namespace {
+
+constexpr int kCausalConvMaxW = 8;
+constexpr int kCausalConvTileT = 128;
+constexpr int kCausalConvBlockD = 128;
+
+// Channel-last [B, L, D] depthwise causal 1D convolution with optional fused SiLU
+// and optional packed-sequence seq_idx [B, L] (int32).
+// Thread layout: blockDim.x = kCausalConvBlockD along D (100% coalesced 128B loads/stores),
+// grid.x = ceil(D / kCausalConvBlockD), grid.y = ceil(L / kCausalConvTileT), grid.z = B.
+template <typename T, typename W_T, bool kHasBias, bool kHasSeqIdx, bool kSilu>
+__global__ void CausalConv1dFwdKernel(
+    const T* __restrict__ x,
+    const W_T* __restrict__ weight,
+    const W_T* __restrict__ bias,
+    const int32_t* __restrict__ seq_idx,
+    T* __restrict__ out,
+    int64_t B,
+    int64_t L,
+    int64_t D,
+    int W) {
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (d >= D) return;
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const int64_t t0 = static_cast<int64_t>(blockIdx.y) * kCausalConvTileT;
+  const int64_t t1 = (t0 + kCausalConvTileT < L) ? (t0 + kCausalConvTileT) : L;
+  if (t0 >= L) return;
+
+  float w_reg[kCausalConvMaxW];
+  const W_T* w_ptr = weight + d * W;
+  #pragma unroll
+  for (int k = 0; k < kCausalConvMaxW; ++k) {
+    w_reg[k] = (k < W) ? ToF32(w_ptr[k]) : 0.0f;
+  }
+  const float b_reg = kHasBias ? ToF32(bias[d]) : 0.0f;
+
+  const T* x_b = x + b * L * D + d;
+  T* out_b = out + b * L * D + d;
+  const int32_t* seq_b = kHasSeqIdx ? (seq_idx + b * L) : nullptr;
+
+  // x_win[j] holds x[t - j] for j = 0..W-1 (shifted each step).
+  float x_win[kCausalConvMaxW];
+  int32_t seq_win[kCausalConvMaxW];
+  #pragma unroll
+  for (int j = 0; j < kCausalConvMaxW; ++j) {
+    x_win[j] = 0.0f;
+    seq_win[j] = -1;
+  }
+  // Preload halo before t0: positions t0 - (W - 1) .. t0 - 1.
+  for (int j = 1; j < W; ++j) {
+    const int64_t tp = t0 - j;
+    if (tp >= 0) {
+      x_win[j - 1] = ToF32(x_b[tp * D]);
+      if constexpr (kHasSeqIdx) seq_win[j - 1] = seq_b[tp];
+    }
+  }
+
+  for (int64_t t = t0; t < t1; ++t) {
+    // Shift window right by 1 so x_win[1..W-1] holds t-1..t-(W-1).
+    #pragma unroll
+    for (int j = kCausalConvMaxW - 1; j >= 1; --j) {
+      x_win[j] = x_win[j - 1];
+      if constexpr (kHasSeqIdx) seq_win[j] = seq_win[j - 1];
+    }
+    x_win[0] = ToF32(x_b[t * D]);
+    int32_t cur_seq = 0;
+    if constexpr (kHasSeqIdx) {
+      cur_seq = seq_b[t];
+      seq_win[0] = cur_seq;
+    }
+
+    float acc = b_reg;
+    #pragma unroll
+    for (int j = 0; j < kCausalConvMaxW; ++j) {
+      if (j < W) {
+        bool valid = true;
+        if constexpr (kHasSeqIdx) {
+          valid = (seq_win[j] == cur_seq);
+        }
+        if (valid) {
+          acc += w_reg[W - 1 - j] * x_win[j];
+        }
+      }
+    }
+    if constexpr (kSilu) {
+      const float s = 1.0f / (1.0f + expf(-acc));
+      acc = acc * s;
+    }
+    out_b[t * D] = FromF32<T>(acc);
+  }
+}
+
+template <typename T, typename W_T, bool kHasBias, bool kHasSeqIdx, bool kSilu>
+__global__ void CausalConv1dBwdKernel(
+    const T* __restrict__ dout,
+    const T* __restrict__ x,
+    const W_T* __restrict__ weight,
+    const W_T* __restrict__ bias,
+    const int32_t* __restrict__ seq_idx,
+    T* __restrict__ dx,
+    float* __restrict__ dw_f32,
+    float* __restrict__ db_f32,
+    int64_t B,
+    int64_t L,
+    int64_t D,
+    int W) {
+  const int64_t d = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (d >= D) return;
+  const int64_t b = static_cast<int64_t>(blockIdx.z);
+  const int64_t t0 = static_cast<int64_t>(blockIdx.y) * kCausalConvTileT;
+  const int64_t t1 = (t0 + kCausalConvTileT < L) ? (t0 + kCausalConvTileT) : L;
+  if (t0 >= L) return;
+
+  float w_reg[kCausalConvMaxW];
+  float dw_acc[kCausalConvMaxW];
+  const W_T* w_ptr = weight + d * W;
+  #pragma unroll
+  for (int k = 0; k < kCausalConvMaxW; ++k) {
+    w_reg[k] = (k < W) ? ToF32(w_ptr[k]) : 0.0f;
+    dw_acc[k] = 0.0f;
+  }
+  const float b_reg = kHasBias ? ToF32(bias[d]) : 0.0f;
+  float db_acc = 0.0f;
+
+  const T* x_b = x + b * L * D + d;
+  const T* dout_b = dout + b * L * D + d;
+  T* dx_b = dx + b * L * D + d;
+  const int32_t* seq_b = kHasSeqIdx ? (seq_idx + b * L) : nullptr;
+
+  // x_win[j] holds x[s - j], dy_win[j] holds dy_raw[s - j] for j = 0..W-1.
+  float x_win[kCausalConvMaxW];
+  int32_t x_seq_win[kCausalConvMaxW];
+  float dy_win[kCausalConvMaxW];
+  int32_t dy_seq_win[kCausalConvMaxW];
+  #pragma unroll
+  for (int j = 0; j < kCausalConvMaxW; ++j) {
+    x_win[j] = 0.0f;
+    x_seq_win[j] = -1;
+    dy_win[j] = 0.0f;
+    dy_seq_win[j] = -1;
+  }
+  // Preload x halo before t0.
+  for (int j = 1; j < W; ++j) {
+    const int64_t tp = t0 - j;
+    if (tp >= 0) {
+      x_win[j - 1] = ToF32(x_b[tp * D]);
+      if constexpr (kHasSeqIdx) x_seq_win[j - 1] = seq_b[tp];
+    }
+  }
+
+  const int64_t s_end = (t1 + W - 1 < L) ? (t1 + W - 1) : L;
+  for (int64_t s = t0; s < s_end; ++s) {
+    #pragma unroll
+    for (int j = kCausalConvMaxW - 1; j >= 1; --j) {
+      x_win[j] = x_win[j - 1];
+      if constexpr (kHasSeqIdx) x_seq_win[j] = x_seq_win[j - 1];
+      dy_win[j] = dy_win[j - 1];
+      if constexpr (kHasSeqIdx) dy_seq_win[j] = dy_seq_win[j - 1];
+    }
+    x_win[0] = ToF32(x_b[s * D]);
+    int32_t cur_seq = 0;
+    if constexpr (kHasSeqIdx) {
+      cur_seq = seq_b[s];
+      x_seq_win[0] = cur_seq;
+    }
+
+    float dy_s = ToF32(dout_b[s * D]);
+    if constexpr (kSilu) {
+      float y_raw = b_reg;
+      #pragma unroll
+      for (int j = 0; j < kCausalConvMaxW; ++j) {
+        if (j < W) {
+          bool valid = true;
+          if constexpr (kHasSeqIdx) valid = (x_seq_win[j] == cur_seq);
+          if (valid) y_raw += w_reg[W - 1 - j] * x_win[j];
+        }
+      }
+      const float sig = 1.0f / (1.0f + expf(-y_raw));
+      dy_s = dy_s * sig * (1.0f + y_raw * (1.0f - sig));
+    }
+
+    if (s < t1) {
+      if constexpr (kHasBias) db_acc += dy_s;
+      #pragma unroll
+      for (int j = 0; j < kCausalConvMaxW; ++j) {
+        if (j < W && s - j >= 0) {
+          bool valid = true;
+          if constexpr (kHasSeqIdx) valid = (x_seq_win[j] == cur_seq);
+          if (valid) dw_acc[W - 1 - j] += dy_s * x_win[j];
+        }
+      }
+    }
+
+    dy_win[0] = dy_s;
+    if constexpr (kHasSeqIdx) dy_seq_win[0] = cur_seq;
+
+    const int64_t t_emit = s - (W - 1);
+    if (t_emit >= t0 && t_emit < t1) {
+      const int32_t t_seq = kHasSeqIdx ? dy_seq_win[W - 1] : 0;
+      float dx_val = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < kCausalConvMaxW; ++j) {
+        if (j < W) {
+          const int idx = (W - 1) - j;
+          bool valid = true;
+          if constexpr (kHasSeqIdx) valid = (dy_seq_win[idx] == t_seq);
+          if (valid) dx_val += w_reg[W - 1 - j] * dy_win[idx];
+        }
+      }
+      dx_b[t_emit * D] = FromF32<T>(dx_val);
+    }
+  }
+
+  // Tail flush when s_end == L (positions where t + (W - 1) >= L).
+  const int64_t t_tail_start = (s_end - (W - 1) > t0) ? (s_end - (W - 1)) : t0;
+  for (int64_t t = t_tail_start; t < t1; ++t) {
+    const int64_t max_j = s_end - t;
+    const int32_t t_seq = kHasSeqIdx ? dy_seq_win[(s_end - 1) - t] : 0;
+    float dx_val = 0.0f;
+    for (int j = 0; j < max_j; ++j) {
+      const int idx = static_cast<int>((s_end - 1) - (t + j));
+      bool valid = true;
+      if constexpr (kHasSeqIdx) valid = (dy_seq_win[idx] == t_seq);
+      if (valid) dx_val += w_reg[W - 1 - j] * dy_win[idx];
+    }
+    dx_b[t * D] = FromF32<T>(dx_val);
+  }
+
+  // Accumulate tile gradients into global FP32 dw/db buffers.
+  float* dw_ptr = dw_f32 + d * W;
+  for (int k = 0; k < W; ++k) {
+    atomicAdd(dw_ptr + k, dw_acc[k]);
+  }
+  if constexpr (kHasBias) {
+    atomicAdd(db_f32 + d, db_acc);
+  }
+}
+
+template <typename T, typename W_T>
+void DispatchCausalConv1dFwd(
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const at::Tensor* bias_ptr,
+    const at::Tensor* seq_ptr,
+    at::Tensor& out,
+    bool silu,
+    cudaStream_t stream) {
+  const int64_t B = x.size(0);
+  const int64_t L = x.size(1);
+  const int64_t D = x.size(2);
+  const int W = static_cast<int>(w.size(1));
+  const dim3 grid(
+      static_cast<unsigned int>((D + kCausalConvBlockD - 1) / kCausalConvBlockD),
+      static_cast<unsigned int>((L + kCausalConvTileT - 1) / kCausalConvTileT),
+      static_cast<unsigned int>(B));
+  const dim3 block(kCausalConvBlockD);
+  const T* x_p = reinterpret_cast<const T*>(x.const_data_ptr());
+  const W_T* w_p = reinterpret_cast<const W_T*>(w.const_data_ptr());
+  const W_T* b_p = bias_ptr ? reinterpret_cast<const W_T*>(bias_ptr->const_data_ptr()) : nullptr;
+  const int32_t* s_p = seq_ptr ? seq_ptr->const_data_ptr<int32_t>() : nullptr;
+  T* o_p = reinterpret_cast<T*>(out.mutable_data_ptr());
+
+  const bool has_b = (b_p != nullptr);
+  const bool has_s = (s_p != nullptr);
+#define LAUNCH_CC_FWD(HB, HS, SI) \
+  CausalConv1dFwdKernel<T, W_T, HB, HS, SI><<<grid, block, 0, stream>>>( \
+      x_p, w_p, b_p, s_p, o_p, B, L, D, W)
+  if (has_b) {
+    if (has_s) {
+      if (silu) LAUNCH_CC_FWD(true, true, true); else LAUNCH_CC_FWD(true, true, false);
+    } else {
+      if (silu) LAUNCH_CC_FWD(true, false, true); else LAUNCH_CC_FWD(true, false, false);
+    }
+  } else {
+    if (has_s) {
+      if (silu) LAUNCH_CC_FWD(false, true, true); else LAUNCH_CC_FWD(false, true, false);
+    } else {
+      if (silu) LAUNCH_CC_FWD(false, false, true); else LAUNCH_CC_FWD(false, false, false);
+    }
+  }
+#undef LAUNCH_CC_FWD
+}
+
+template <typename T, typename W_T>
+void DispatchCausalConv1dBwd(
+    const at::Tensor& dout,
+    const at::Tensor& x,
+    const at::Tensor& w,
+    const at::Tensor* bias_ptr,
+    const at::Tensor* seq_ptr,
+    at::Tensor& dx,
+    at::Tensor& dw_f32,
+    at::Tensor& db_f32,
+    bool silu,
+    cudaStream_t stream) {
+  const int64_t B = x.size(0);
+  const int64_t L = x.size(1);
+  const int64_t D = x.size(2);
+  const int W = static_cast<int>(w.size(1));
+  const dim3 grid(
+      static_cast<unsigned int>((D + kCausalConvBlockD - 1) / kCausalConvBlockD),
+      static_cast<unsigned int>((L + kCausalConvTileT - 1) / kCausalConvTileT),
+      static_cast<unsigned int>(B));
+  const dim3 block(kCausalConvBlockD);
+  const T* dout_p = reinterpret_cast<const T*>(dout.const_data_ptr());
+  const T* x_p = reinterpret_cast<const T*>(x.const_data_ptr());
+  const W_T* w_p = reinterpret_cast<const W_T*>(w.const_data_ptr());
+  const W_T* b_p = bias_ptr ? reinterpret_cast<const W_T*>(bias_ptr->const_data_ptr()) : nullptr;
+  const int32_t* s_p = seq_ptr ? seq_ptr->const_data_ptr<int32_t>() : nullptr;
+  T* dx_p = reinterpret_cast<T*>(dx.mutable_data_ptr());
+  float* dw_p = dw_f32.mutable_data_ptr<float>();
+  float* db_p = bias_ptr ? db_f32.mutable_data_ptr<float>() : nullptr;
+
+  const bool has_b = (b_p != nullptr);
+  const bool has_s = (s_p != nullptr);
+#define LAUNCH_CC_BWD(HB, HS, SI) \
+  CausalConv1dBwdKernel<T, W_T, HB, HS, SI><<<grid, block, 0, stream>>>( \
+      dout_p, x_p, w_p, b_p, s_p, dx_p, dw_p, db_p, B, L, D, W)
+  if (has_b) {
+    if (has_s) {
+      if (silu) LAUNCH_CC_BWD(true, true, true); else LAUNCH_CC_BWD(true, true, false);
+    } else {
+      if (silu) LAUNCH_CC_BWD(true, false, true); else LAUNCH_CC_BWD(true, false, false);
+    }
+  } else {
+    if (has_s) {
+      if (silu) LAUNCH_CC_BWD(false, true, true); else LAUNCH_CC_BWD(false, true, false);
+    } else {
+      if (silu) LAUNCH_CC_BWD(false, false, true); else LAUNCH_CC_BWD(false, false, false);
+    }
+  }
+#undef LAUNCH_CC_BWD
+}
+
+}  // namespace
+
+at::Tensor CausalConv1dFwd(
+    const at::Tensor& x_in,
+    const at::Tensor& weight_in,
+    const std::optional<at::Tensor>& bias_opt,
+    const std::optional<at::Tensor>& seq_idx_opt,
+    bool silu_activation) {
+  TORCH_CHECK(x_in.dim() == 3, "CausalConv1dFwd: x must be 3D [B, L, D]");
+  TORCH_CHECK(weight_in.dim() == 2, "CausalConv1dFwd: weight must be 2D [D, W]");
+  const int64_t D = x_in.size(2);
+  const int64_t W = weight_in.size(1);
+  TORCH_CHECK(weight_in.size(0) == D, "CausalConv1dFwd: weight D mismatch");
+  TORCH_CHECK(W >= 1 && W <= kCausalConvMaxW, "CausalConv1dFwd: W must be in [1, 8]");
+
+  auto x = x_in.contiguous();
+  auto w = weight_in.contiguous();
+  at::Tensor b_t;
+  const at::Tensor* b_ptr = nullptr;
+  if (bias_opt.has_value() && bias_opt->defined()) {
+    b_t = (bias_opt->scalar_type() == w.scalar_type() ? *bias_opt : bias_opt->to(w.scalar_type())).contiguous();
+    TORCH_CHECK(b_t.numel() == D, "CausalConv1dFwd: bias size mismatch");
+    b_ptr = &b_t;
+  }
+  at::Tensor s_t;
+  const at::Tensor* s_ptr = nullptr;
+  if (seq_idx_opt.has_value() && seq_idx_opt->defined()) {
+    s_t = (seq_idx_opt->scalar_type() == at::kInt ? *seq_idx_opt : seq_idx_opt->to(at::kInt)).contiguous();
+    TORCH_CHECK(s_t.dim() == 2 && s_t.size(0) == x.size(0) && s_t.size(1) == x.size(1),
+                "CausalConv1dFwd: seq_idx shape must match [B, L]");
+    s_ptr = &s_t;
+  }
+
+  auto out = at::empty(x.sizes(), x.options());
+  if (x.numel() == 0) return out;
+
+  const c10::OptionalDeviceGuard guard(x.device());
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(x.device().index()));
+  const auto x_dt = x.scalar_type();
+  const auto w_dt = w.scalar_type();
+  if (x_dt == at::kBFloat16 && w_dt == at::kBFloat16) {
+    DispatchCausalConv1dFwd<__nv_bfloat16, __nv_bfloat16>(x, w, b_ptr, s_ptr, out, silu_activation, stream);
+  } else if (x_dt == at::kBFloat16 && w_dt == at::kFloat) {
+    DispatchCausalConv1dFwd<__nv_bfloat16, float>(x, w, b_ptr, s_ptr, out, silu_activation, stream);
+  } else if (x_dt == at::kFloat && w_dt == at::kFloat) {
+    DispatchCausalConv1dFwd<float, float>(x, w, b_ptr, s_ptr, out, silu_activation, stream);
+  } else if (x_dt == at::kHalf && w_dt == at::kHalf) {
+    DispatchCausalConv1dFwd<__half, __half>(x, w, b_ptr, s_ptr, out, silu_activation, stream);
+  } else if (x_dt == at::kHalf && w_dt == at::kFloat) {
+    DispatchCausalConv1dFwd<__half, float>(x, w, b_ptr, s_ptr, out, silu_activation, stream);
+  } else {
+    TORCH_CHECK(false, "CausalConv1dFwd: unsupported dtype combo");
+  }
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "CausalConv1dFwd failed: ", cudaGetErrorString(err));
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> CausalConv1dBwd(
+    const at::Tensor& dout_in,
+    const at::Tensor& x_in,
+    const at::Tensor& weight_in,
+    const std::optional<at::Tensor>& bias_opt,
+    const std::optional<at::Tensor>& seq_idx_opt,
+    bool silu_activation) {
+  auto dout = dout_in.contiguous();
+  auto x = x_in.contiguous();
+  auto w = weight_in.contiguous();
+  const int64_t D = x.size(2);
+  const int64_t W = w.size(1);
+
+  at::Tensor b_t;
+  const at::Tensor* b_ptr = nullptr;
+  if (bias_opt.has_value() && bias_opt->defined()) {
+    b_t = (bias_opt->scalar_type() == w.scalar_type() ? *bias_opt : bias_opt->to(w.scalar_type())).contiguous();
+    b_ptr = &b_t;
+  }
+  at::Tensor s_t;
+  const at::Tensor* s_ptr = nullptr;
+  if (seq_idx_opt.has_value() && seq_idx_opt->defined()) {
+    s_t = (seq_idx_opt->scalar_type() == at::kInt ? *seq_idx_opt : seq_idx_opt->to(at::kInt)).contiguous();
+    s_ptr = &s_t;
+  }
+
+  auto dx = at::empty(x.sizes(), x.options());
+  auto dw_f32 = at::zeros({D, W}, w.options().dtype(at::kFloat));
+  auto db_f32 = b_ptr ? at::zeros({D}, w.options().dtype(at::kFloat)) : at::Tensor();
+  if (x.numel() == 0) {
+    auto dw = (w.scalar_type() == at::kFloat) ? dw_f32 : dw_f32.to(w.scalar_type());
+    auto db = b_ptr ? ((bias_opt->scalar_type() == at::kFloat) ? db_f32 : db_f32.to(bias_opt->scalar_type()))
+                    : at::empty({0}, w.options());
+    return {dx, dw, db};
+  }
+
+  const c10::OptionalDeviceGuard guard(x.device());
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(x.device().index()));
+  const auto x_dt = x.scalar_type();
+  const auto w_dt = w.scalar_type();
+  if (x_dt == at::kBFloat16 && w_dt == at::kBFloat16) {
+    DispatchCausalConv1dBwd<__nv_bfloat16, __nv_bfloat16>(
+        dout, x, w, b_ptr, s_ptr, dx, dw_f32, db_f32, silu_activation, stream);
+  } else if (x_dt == at::kBFloat16 && w_dt == at::kFloat) {
+    DispatchCausalConv1dBwd<__nv_bfloat16, float>(
+        dout, x, w, b_ptr, s_ptr, dx, dw_f32, db_f32, silu_activation, stream);
+  } else if (x_dt == at::kFloat && w_dt == at::kFloat) {
+    DispatchCausalConv1dBwd<float, float>(
+        dout, x, w, b_ptr, s_ptr, dx, dw_f32, db_f32, silu_activation, stream);
+  } else if (x_dt == at::kHalf && w_dt == at::kHalf) {
+    DispatchCausalConv1dBwd<__half, __half>(
+        dout, x, w, b_ptr, s_ptr, dx, dw_f32, db_f32, silu_activation, stream);
+  } else if (x_dt == at::kHalf && w_dt == at::kFloat) {
+    DispatchCausalConv1dBwd<__half, float>(
+        dout, x, w, b_ptr, s_ptr, dx, dw_f32, db_f32, silu_activation, stream);
+  } else {
+    TORCH_CHECK(false, "CausalConv1dBwd: unsupported dtype combo");
+  }
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "CausalConv1dBwd failed: ", cudaGetErrorString(err));
+  auto dw = (w.scalar_type() == at::kFloat) ? dw_f32 : dw_f32.to(w.scalar_type());
+  auto db = b_ptr ? ((bias_opt->scalar_type() == at::kFloat) ? db_f32 : db_f32.to(bias_opt->scalar_type()))
+                  : at::empty({0}, w.options());
+  return {dx, dw, db};
+}
+
+
+namespace {
+
+struct AdamWTensorDesc {
+  float* param;
+  const float* grad;
+  float* exp_avg;
+  float* exp_avg_sq;
+  int64_t numel;
+  int64_t chunk_end;  // prefix sum of chunks (inclusive upper bound)
+};
+
+constexpr int64_t kAdamWChunkElems = 32768;
+
+__global__ void FusedAdamWMultiTensorKernel(
+    const AdamWTensorDesc* __restrict__ descs,
+    int num_tensors,
+    int64_t total_chunks,
+    float lr,
+    float beta1,
+    float one_minus_beta1,
+    float beta2,
+    float one_minus_beta2,
+    float step_size,
+    float inv_sqrt_bc2,
+    float wd_factor,
+    float eps) {
+  for (int64_t chunk = blockIdx.x; chunk < total_chunks; chunk += gridDim.x) {
+    // Binary search tensor index containing `chunk`.
+    int lo = 0, hi = num_tensors - 1;
+    while (lo < hi) {
+      int mid = (lo + hi) >> 1;
+      if (descs[mid].chunk_end <= chunk) lo = mid + 1;
+      else hi = mid;
+    }
+    const AdamWTensorDesc d = descs[lo];
+    const int64_t prev_end = (lo > 0) ? descs[lo - 1].chunk_end : 0;
+    const int64_t local_chunk = chunk - prev_end;
+    const int64_t start = local_chunk * kAdamWChunkElems;
+    const int64_t end = (start + kAdamWChunkElems < d.numel) ? (start + kAdamWChunkElems) : d.numel;
+
+    float* __restrict__ p = d.param;
+    const float* __restrict__ g = d.grad;
+    float* __restrict__ m = d.exp_avg;
+    float* __restrict__ v = d.exp_avg_sq;
+
+    const bool vec_ok = ((start & 3) == 0) && ((end & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(p) & 15u) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(g) & 15u) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(m) & 15u) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(v) & 15u) == 0);
+    if (vec_ok) {
+      const int64_t v_start = start >> 2;
+      const int64_t v_end = end >> 2;
+      float4* pv = reinterpret_cast<float4*>(p);
+      const float4* gv = reinterpret_cast<const float4*>(g);
+      float4* mv = reinterpret_cast<float4*>(m);
+      float4* vv = reinterpret_cast<float4*>(v);
+      for (int64_t vi = v_start + threadIdx.x; vi < v_end; vi += blockDim.x) {
+        float4 pf = pv[vi];
+        const float4 gf = gv[vi];
+        float4 mf = mv[vi];
+        float4 vf = vv[vi];
+
+        #define ADAMW_UPD(COMP) \
+          do { \
+            float pv_ = pf.COMP * wd_factor; \
+            float mv_ = beta1 * mf.COMP + one_minus_beta1 * gf.COMP; \
+            float vv_ = beta2 * vf.COMP + one_minus_beta2 * gf.COMP * gf.COMP; \
+            float den_ = sqrtf(vv_) * inv_sqrt_bc2 + eps; \
+            pf.COMP = pv_ - step_size * (mv_ / den_); \
+            mf.COMP = mv_; \
+            vf.COMP = vv_; \
+          } while (0)
+        ADAMW_UPD(x);
+        ADAMW_UPD(y);
+        ADAMW_UPD(z);
+        ADAMW_UPD(w);
+        #undef ADAMW_UPD
+
+        pv[vi] = pf;
+        mv[vi] = mf;
+        vv[vi] = vf;
+      }
+    } else {
+      for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        float pv_ = p[i] * wd_factor;
+        const float gv_ = g[i];
+        float mv_ = beta1 * m[i] + one_minus_beta1 * gv_;
+        float vv_ = beta2 * v[i] + one_minus_beta2 * gv_ * gv_;
+        float den_ = sqrtf(vv_) * inv_sqrt_bc2 + eps;
+        p[i] = pv_ - step_size * (mv_ / den_);
+        m[i] = mv_;
+        v[i] = vv_;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void FusedAdamWStep(
+    at::TensorList params,
+    at::TensorList grads,
+    at::TensorList exp_avgs,
+    at::TensorList exp_avg_sqs,
+    int64_t step,
+    double lr,
+    double beta1,
+    double beta2,
+    double weight_decay,
+    double eps) {
+  const size_t n = params.size();
+  if (n == 0) return;
+  TORCH_CHECK(grads.size() == n && exp_avgs.size() == n && exp_avg_sqs.size() == n,
+              "FusedAdamWStep: list length mismatch");
+  TORCH_CHECK(step >= 1, "FusedAdamWStep: step must be >= 1");
+
+  const auto dev = params[0].device();
+  const c10::OptionalDeviceGuard guard(dev);
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(dev.index()));
+
+  std::vector<AdamWTensorDesc> host_descs;
+  host_descs.reserve(n);
+  int64_t total_chunks = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const int64_t numel = params[i].numel();
+    if (numel == 0) continue;
+    TORCH_CHECK(params[i].scalar_type() == at::kFloat &&
+                grads[i].scalar_type() == at::kFloat &&
+                exp_avgs[i].scalar_type() == at::kFloat &&
+                exp_avg_sqs[i].scalar_type() == at::kFloat,
+                "FusedAdamWStep: expected contiguous float32 tensors");
+    TORCH_CHECK(params[i].is_contiguous() && grads[i].is_contiguous() &&
+                exp_avgs[i].is_contiguous() && exp_avg_sqs[i].is_contiguous(),
+                "FusedAdamWStep: tensors must be contiguous");
+    const int64_t chunks = (numel + kAdamWChunkElems - 1) / kAdamWChunkElems;
+    total_chunks += chunks;
+    AdamWTensorDesc d{};
+    d.param = params[i].mutable_data_ptr<float>();
+    d.grad = grads[i].const_data_ptr<float>();
+    d.exp_avg = exp_avgs[i].mutable_data_ptr<float>();
+    d.exp_avg_sq = exp_avg_sqs[i].mutable_data_ptr<float>();
+    d.numel = numel;
+    d.chunk_end = total_chunks;
+    host_descs.push_back(d);
+  }
+  if (host_descs.empty()) return;
+
+  const size_t desc_bytes = host_descs.size() * sizeof(AdamWTensorDesc);
+  auto dev_descs = at::empty({static_cast<int64_t>(desc_bytes)}, params[0].options().dtype(at::kByte));
+  auto cp_err = cudaMemcpyAsync(
+      dev_descs.mutable_data_ptr(), host_descs.data(), desc_bytes, cudaMemcpyHostToDevice, stream);
+  TORCH_CHECK(cp_err == cudaSuccess, "FusedAdamWStep memcpy failed: ", cudaGetErrorString(cp_err));
+
+  const double bc1 = 1.0 - std::pow(beta1, static_cast<double>(step));
+  const double bc2 = 1.0 - std::pow(beta2, static_cast<double>(step));
+  const float step_size = static_cast<float>(lr / bc1);
+  const float inv_sqrt_bc2 = static_cast<float>(1.0 / std::sqrt(bc2));
+  const float wd_factor = static_cast<float>(1.0 - lr * weight_decay);
+
+  const int blocks = static_cast<int>(std::min<int64_t>(total_chunks, 2048));
+  constexpr int threads = 256;
+  FusedAdamWMultiTensorKernel<<<blocks, threads, 0, stream>>>(
+      reinterpret_cast<const AdamWTensorDesc*>(dev_descs.const_data_ptr()),
+      static_cast<int>(host_descs.size()),
+      total_chunks,
+      static_cast<float>(lr),
+      static_cast<float>(beta1),
+      static_cast<float>(1.0 - beta1),
+      static_cast<float>(beta2),
+      static_cast<float>(1.0 - beta2),
+      step_size,
+      inv_sqrt_bc2,
+      wd_factor,
+      static_cast<float>(eps));
+  auto err = cudaGetLastError();
+  TORCH_CHECK(err == cudaSuccess, "FusedAdamWStep kernel failed: ", cudaGetErrorString(err));
 }
 
 }  // namespace flagos::nvidia

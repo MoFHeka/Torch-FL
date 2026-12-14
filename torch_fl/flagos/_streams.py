@@ -207,9 +207,9 @@ class _GuardStreams:
     """Stream identity and selection through the registered PyTorch guard."""
 
     def create(self, index, priority):
-        # The flagos facade on these builds has always been a borrowed view.
-        # torch.Stream(device="flagos") requests a separate runtime stream.
-        return self.current(index)
+        # Allocate a real separate runtime stream so FSDP2/NCCL can overlap
+        # communication and compute concurrently.
+        return create_guard_stream(index, priority)
 
     def current(self, index):
         return _GuardStream(torch.accelerator.current_stream(index))

@@ -424,7 +424,15 @@ Block* CachingDeviceAllocator::alloc_block(
 
   Block* block = try_obtain_block();
   if (!block) {
-    // OOM - try to free cached blocks and retry.
+    // First drain any pending cross-stream events (cheap event sync, avoids
+    // tearing down 40+ GB of expandable segments when blocks are just waiting on NCCL).
+    process_events(state);
+    if (drain_pending_events(state)) {
+      block = try_obtain_block();
+    }
+  }
+  if (!block) {
+    // Still OOM - release cached blocks and retry.
     process_events(state);
     release_cached_blocks(state);
     state.stats.num_alloc_retries++;
@@ -753,28 +761,52 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
 }
 
 void CachingDeviceAllocator::process_events(DeviceState& state) {
-  while (!state.outstanding_events.empty()) {
-    auto& [event, block] = state.outstanding_events.front();
-
-    Error_t status = backend_->event_query(event);
-    if (status == ErrorNotReady) {
-      // Events are ordered; if this one isn't ready, none after it are.
-      break;
+  auto drain_deque = [&](std::deque<std::pair<Event_t, Block*>>& q) {
+    while (!q.empty()) {
+      auto& [event, block] = q.front();
+      Error_t status = backend_->event_query(event);
+      if (status == ErrorNotReady) {
+        // Events on the same stream are FIFO-ordered.
+        break;
+      }
+      backend_->event_destroy(event);
+      block->event_count--;
+      if (block->event_count == 0 && !block->allocated) {
+        Block* merged = try_merge_blocks(block, state);
+        TORCH_INTERNAL_ASSERT(merged->pool != nullptr);
+        merged->pool->blocks.insert(merged);
+      }
+      q.pop_front();
     }
-
-    // Event completed - destroy it and decrement block's event count.
-    backend_->event_destroy(event);
-    block->event_count--;
-
-    if (block->event_count == 0 && !block->allocated) {
-      // Block is fully released from all streams, return to pool.
-      Block* merged = try_merge_blocks(block, state);
-      TORCH_INTERNAL_ASSERT(merged->pool != nullptr);
-      merged->pool->blocks.insert(merged);
-    }
-
-    state.outstanding_events.pop_front();
+  };
+  drain_deque(state.outstanding_events);
+  for (auto& kv : state.stream_events) {
+    drain_deque(kv.second);
   }
+}
+
+bool CachingDeviceAllocator::drain_pending_events(DeviceState& state) {
+  bool drained = false;
+  auto sync_deque = [&](std::deque<std::pair<Event_t, Block*>>& q) {
+    while (!q.empty()) {
+      auto& [event, block] = q.front();
+      ::EventSynchronize(event);
+      backend_->event_destroy(event);
+      block->event_count--;
+      if (block->event_count == 0 && !block->allocated) {
+        Block* merged = try_merge_blocks(block, state);
+        TORCH_INTERNAL_ASSERT(merged->pool != nullptr);
+        merged->pool->blocks.insert(merged);
+      }
+      q.pop_front();
+      drained = true;
+    }
+  };
+  sync_deque(state.outstanding_events);
+  for (auto& kv : state.stream_events) {
+    sync_deque(kv.second);
+  }
+  return drained;
 }
 
 // --- Public API ---
@@ -905,7 +937,7 @@ void CachingDeviceAllocator::record_stream(
   TORCH_CHECK(err == Success, "Failed to record event for record_stream");
 
   block->event_count++;
-  state.outstanding_events.push_back({event, block});
+  state.stream_events[stream].push_back({event, block});
 }
 
 std::pair<size_t, size_t> CachingDeviceAllocator::get_memory_info(int device) {

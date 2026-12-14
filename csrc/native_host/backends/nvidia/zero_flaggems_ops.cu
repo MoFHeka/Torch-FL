@@ -2031,10 +2031,66 @@ template <typename T>
 __global__ void MaskedScatterKernel(
     const T* __restrict__ self, const int64_t* __restrict__ flags,
     const int64_t* __restrict__ offsets, const T* __restrict__ source,
-    T* __restrict__ out, int64_t n) {
+    T* __restrict__ out, int64_t n, int64_t src_n) {
   const int64_t stride = int64_t(blockDim.x) * gridDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-    out[i] = flags[i] ? source[offsets[i]] : self[i];
+    if (flags[i]) {
+      const int64_t off = offsets[i];
+      out[i] = (off < src_n) ? source[off] : self[i];
+    } else {
+      out[i] = self[i];
+    }
+  }
+}
+
+__global__ void MaskedScatterRowsBytesVec16Kernel(
+    const uint4* __restrict__ self,
+    const bool* __restrict__ row_mask,
+    const int64_t* __restrict__ row_offsets,
+    const uint4* __restrict__ source,
+    uint4* __restrict__ out,
+    int64_t num_rows,
+    int64_t vecs_per_row,
+    int64_t src_rows) {
+  for (int64_t r = blockIdx.x; r < num_rows; r += gridDim.x) {
+    const bool take = row_mask[r];
+    const uint4* src_ptr = self + r * vecs_per_row;
+    if (take) {
+      const int64_t sr = row_offsets[r];
+      if (sr < src_rows) {
+        src_ptr = source + sr * vecs_per_row;
+      }
+    }
+    uint4* dst_ptr = out + r * vecs_per_row;
+    for (int64_t v = threadIdx.x; v < vecs_per_row; v += blockDim.x) {
+      dst_ptr[v] = src_ptr[v];
+    }
+  }
+}
+
+template <typename T>
+__global__ void MaskedScatterRowsScalarKernel(
+    const T* __restrict__ self,
+    const bool* __restrict__ row_mask,
+    const int64_t* __restrict__ row_offsets,
+    const T* __restrict__ source,
+    T* __restrict__ out,
+    int64_t num_rows,
+    int64_t row_elems,
+    int64_t src_rows) {
+  for (int64_t r = blockIdx.x; r < num_rows; r += gridDim.x) {
+    const bool take = row_mask[r];
+    const T* src_ptr = self + r * row_elems;
+    if (take) {
+      const int64_t sr = row_offsets[r];
+      if (sr < src_rows) {
+        src_ptr = source + sr * row_elems;
+      }
+    }
+    T* dst_ptr = out + r * row_elems;
+    for (int64_t c = threadIdx.x; c < row_elems; c += blockDim.x) {
+      dst_ptr[c] = src_ptr[c];
+    }
   }
 }
 
@@ -2089,6 +2145,25 @@ __global__ void ScatterAddKernel(
       AtomicAddVal<T>(&self[o_self], src[o_src]);
     }
   }
+}
+
+void ExclusiveSumInt64Async(
+    const at::Tensor& flags, at::Tensor& offsets, cudaStream_t stream) {
+  const int64_t n = flags.numel();
+  if (n == 0) return;
+  size_t temp_bytes = 0;
+  CheckCuda(
+      cub::DeviceScan::ExclusiveSum(
+          nullptr, temp_bytes,
+          flags.const_data_ptr<int64_t>(), offsets.mutable_data_ptr<int64_t>(), n, stream),
+      "cub ExclusiveSumAsync query");
+  auto temp = at::empty({static_cast<int64_t>(std::max<size_t>(temp_bytes, 1))},
+                        flags.options().dtype(at::kByte));
+  CheckCuda(
+      cub::DeviceScan::ExclusiveSum(
+          temp.mutable_data_ptr(), temp_bytes,
+          flags.const_data_ptr<int64_t>(), offsets.mutable_data_ptr<int64_t>(), n, stream),
+      "cub ExclusiveSumAsync run");
 }
 
 void ExclusiveSumInt64(
@@ -2421,7 +2496,76 @@ at::Tensor MaskedSelectNvidia(const at::Tensor& self, const at::Tensor& mask) {
 
 at::Tensor MaskedScatterNvidia(
     const at::Tensor& self, const at::Tensor& mask, const at::Tensor& source) {
-  auto bcast = at::broadcast_tensors({self, mask.to(at::kBool)});
+  auto bool_mask = (mask.scalar_type() == at::kBool) ? mask : mask.to(at::kBool);
+  // Fast zero-host-sync row-broadcast path: when mask is uniform across the last
+  // dimension (e.g. Qwen3.5 image_mask expanded across hidden_size=2560), scan only
+  // num_rows = numel / D instead of all numel elements and copy whole rows with uint4.
+  const bool mask_last_uniform =
+      (bool_mask.dim() == 0) ||
+      (bool_mask.size(-1) == 1) ||
+      (bool_mask.stride(-1) == 0);
+  if (self.dim() >= 2 && mask_last_uniform && self.size(-1) > 1 &&
+      bool_mask.dim() <= self.dim() &&
+      at::is_expandable_to(bool_mask.sizes(), self.sizes())) {
+    const int64_t D = self.size(-1);
+    if (source.numel() % D == 0) {
+      auto x = self.contiguous();
+      const int64_t n = x.numel();
+      auto out = at::empty_like(x);
+      if (n == 0) return out;
+      const int64_t R = n / D;
+      auto src = (source.scalar_type() == x.scalar_type()
+                      ? source
+                      : source.to(x.scalar_type()))
+                     .contiguous();
+      const int64_t src_rows = src.numel() / D;
+      // Extract 1D contiguous row_mask of length R without expanding the last dim.
+      at::Tensor m_lead = (bool_mask.dim() > 0) ? bool_mask.select(-1, 0) : bool_mask;
+      std::vector<int64_t> row_shape(x.sizes().begin(), x.sizes().end() - 1);
+      auto row_mask = m_lead.expand(row_shape).contiguous().view({R});
+      const c10::DeviceGuard guard(x.device());
+      auto stream = StreamFor(x.device());
+      auto idx_opts = x.options().dtype(at::kLong);
+      auto flags = at::empty({R}, idx_opts);
+      TruthyFlagsKernel<bool><<<BlocksFor(R), kThreads, 0, stream>>>(
+          row_mask.const_data_ptr<bool>(), flags.mutable_data_ptr<int64_t>(), R);
+      auto offsets = at::empty({R}, idx_opts);
+      ExclusiveSumInt64Async(flags, offsets, stream);
+      const int64_t row_bytes = D * static_cast<int64_t>(x.element_size());
+      const int blocks = static_cast<int>(std::min<int64_t>(R, 65535));
+      if ((row_bytes & 15) == 0 &&
+          (reinterpret_cast<uintptr_t>(x.const_data_ptr()) & 15u) == 0 &&
+          (reinterpret_cast<uintptr_t>(src.const_data_ptr()) & 15u) == 0 &&
+          (reinterpret_cast<uintptr_t>(out.mutable_data_ptr()) & 15u) == 0) {
+        const int64_t vecs = row_bytes >> 4;
+        const int threads = (vecs <= 128) ? 128 : 256;
+        MaskedScatterRowsBytesVec16Kernel<<<blocks, threads, 0, stream>>>(
+            static_cast<const uint4*>(x.const_data_ptr()),
+            row_mask.const_data_ptr<bool>(),
+            offsets.const_data_ptr<int64_t>(),
+            static_cast<const uint4*>(src.const_data_ptr()),
+            static_cast<uint4*>(out.mutable_data_ptr()),
+            R, vecs, src_rows);
+      } else {
+        AT_DISPATCH_ALL_TYPES_AND3(
+            at::kHalf, at::kBFloat16, at::kBool, x.scalar_type(),
+            "flagos_nvidia_masked_scatter_rows", [&] {
+              MaskedScatterRowsScalarKernel<scalar_t><<<blocks, kThreads, 0, stream>>>(
+                  x.const_data_ptr<scalar_t>(),
+                  row_mask.const_data_ptr<bool>(),
+                  offsets.const_data_ptr<int64_t>(),
+                  src.const_data_ptr<scalar_t>(),
+                  out.mutable_data_ptr<scalar_t>(),
+                  R, D, src_rows);
+            });
+      }
+      CheckCuda(cudaGetLastError(), "masked_scatter_rows");
+      return out;
+    }
+  }
+
+  // General zero-host-sync fallback.
+  auto bcast = at::broadcast_tensors({self, bool_mask});
   auto x = bcast[0].contiguous();
   auto m = bcast[1].contiguous();
   auto src = (source.scalar_type() == x.scalar_type() ? source : source.to(x.scalar_type())).contiguous();
@@ -2435,16 +2579,12 @@ at::Tensor MaskedScatterNvidia(
   TruthyFlagsKernel<bool><<<BlocksFor(n), kThreads, 0, stream>>>(
       m.const_data_ptr<bool>(), flags.mutable_data_ptr<int64_t>(), n);
   auto offsets = at::empty({n}, idx_opts);
-  int64_t total_true = 0;
-  ExclusiveSumInt64(flags, offsets, total_true, stream);
-  TORCH_CHECK(total_true <= src.numel(),
-              "masked_scatter: number of True elements (", total_true,
-              ") exceeds source numel (", src.numel(), ")");
+  ExclusiveSumInt64Async(flags, offsets, stream);
   AT_DISPATCH_ALL_TYPES_AND3(at::kHalf, at::kBFloat16, at::kBool, x.scalar_type(), "flagos_nvidia_masked_scatter", [&] {
     MaskedScatterKernel<scalar_t><<<BlocksFor(n), kThreads, 0, stream>>>(
         x.const_data_ptr<scalar_t>(), flags.const_data_ptr<int64_t>(),
         offsets.const_data_ptr<int64_t>(), src.const_data_ptr<scalar_t>(),
-        out.mutable_data_ptr<scalar_t>(), n);
+        out.mutable_data_ptr<scalar_t>(), n, src.numel());
   });
   CheckCuda(cudaGetLastError(), "masked_scatter");
   return out;

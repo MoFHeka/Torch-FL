@@ -46,6 +46,7 @@
 #include "native_host/backends/nvidia/sort.h"
 #include "native_host/backends/nvidia/layer_norm.h"
 #include "native_host/backends/nvidia/fused_ops.h"
+#include "native_host/backends/nvidia/sdpa_fp32.h"
 #include <ATen/ops/isfinite_native.h>
 #include "native_host/backends/nvidia/copy.h"
 #include "native_host/backends/nvidia/pointwise.h"
@@ -2349,6 +2350,11 @@ TORCH_LIBRARY_FRAGMENT(flagos, m) {
   m.def("qwen_gated_rmsnorm_bwd(Tensor dy, Tensor x, Tensor gate, Tensor weight, Tensor rstd) -> (Tensor, Tensor, Tensor)");
   m.def("fused_silu_mul_fwd(Tensor gate, Tensor up) -> Tensor");
   m.def("fused_silu_mul_bwd(Tensor dout, Tensor gate, Tensor up) -> (Tensor, Tensor)");
+  m.def("causal_conv1d_fwd(Tensor x, Tensor weight, Tensor? bias, Tensor? seq_idx, bool silu_activation) -> Tensor");
+  m.def("causal_conv1d_bwd(Tensor dout, Tensor x, Tensor weight, Tensor? bias, Tensor? seq_idx, bool silu_activation) -> (Tensor, Tensor, Tensor)");
+  m.def("flash_attn_tf32_d64_fwd(Tensor query, Tensor key, Tensor value, float scale) -> (Tensor, Tensor)");
+  m.def("flash_attn_tf32_d64_bwd(Tensor grad_output, Tensor query, Tensor key, Tensor value, Tensor output, Tensor lse, float scale) -> (Tensor, Tensor, Tensor)");
+  m.def("fused_adamw_step(Tensor[] params, Tensor[] grads, Tensor[] exp_avgs, Tensor[] exp_avg_sqs, int step, float lr, float beta1, float beta2, float weight_decay, float eps) -> ()");
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
   m.def("cudnn_flash_attn_padded_fwd(Tensor query, Tensor key, Tensor value, Tensor? seq_len, Tensor? left_pad, bool causal, float scale) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
   m.def("cudnn_flash_attn_padded_bwd(Tensor grad_out_bshd, Tensor q_p, Tensor k_p, Tensor v_p, Tensor out_p, Tensor stats, Tensor sl_q, Tensor? left_pad, int sq_orig, int sk_orig, bool causal, float scale) -> (Tensor, Tensor, Tensor)");
@@ -2364,6 +2370,11 @@ TORCH_LIBRARY_IMPL(flagos, PrivateUse1, m) {
   m.impl("qwen_gated_rmsnorm_bwd", &::flagos::nvidia::QwenGatedRMSNormBwd);
   m.impl("fused_silu_mul_fwd", &::flagos::nvidia::FusedSiluMulFwd);
   m.impl("fused_silu_mul_bwd", &::flagos::nvidia::FusedSiluMulBwd);
+  m.impl("causal_conv1d_fwd", &::flagos::nvidia::CausalConv1dFwd);
+  m.impl("causal_conv1d_bwd", &::flagos::nvidia::CausalConv1dBwd);
+  m.impl("flash_attn_tf32_d64_fwd", &::flagos::nvidia::FlashAttnTf32D64Fwd);
+  m.impl("flash_attn_tf32_d64_bwd", &::flagos::nvidia::FlashAttnTf32D64Bwd);
+  m.impl("fused_adamw_step", &::flagos::nvidia::FusedAdamWStep);
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
   m.impl("cudnn_flash_attn_padded_fwd", &::flagos::nvidia::CuDnnFlashAttnPaddedFwd);
   m.impl("cudnn_flash_attn_padded_bwd", &::flagos::nvidia::CuDnnFlashAttnPaddedBwd);

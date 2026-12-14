@@ -5,6 +5,7 @@
 
 #include <ATen/core/Tensor.h>
 #include <optional>
+#include <tuple>
 
 namespace flagos::nvidia {
 
@@ -18,5 +19,22 @@ at::Tensor TryFp32FlashAttentionForward(
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa);
+
+// True O(N)-memory TF32 FlashAttention-2 forward (with LSE) & backward (D == 64, non-causal, no mask).
+// Accelerates Stage 2 Teacher FDM 12-layer AdaLN self-attention and frees ~5-6 GiB HBM.
+std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    double scale);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
+    const at::Tensor& grad_output,
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& output,
+    const at::Tensor& lse,
+    double scale);
 
 }  // namespace flagos::nvidia

@@ -17,6 +17,8 @@
 #include <c10/util/accumulate.h>
 #include "aten/generated/ops.h"
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
+#include <ATen/ExpandUtils.h>
 #include <cuda_runtime.h>
 #include <flagos.h>
 #include <thrust/gather.h>
@@ -471,6 +473,92 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 namespace at::native::flagos {
 namespace {
 
+__global__ void MsbTruthyFlagsKernel(const bool* __restrict__ mask, int64_t* __restrict__ flags, int64_t n) {
+  const int64_t stride = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    flags[i] = mask[i] ? 1 : 0;
+  }
+}
+
+__global__ void MsbRowsVec16Kernel(
+    const uint4* __restrict__ grad_out,
+    const bool* __restrict__ row_mask,
+    const int64_t* __restrict__ row_offsets,
+    uint4* __restrict__ out,
+    int64_t num_rows,
+    int64_t vecs_per_row,
+    int64_t dst_rows) {
+  for (int64_t r = blockIdx.x; r < num_rows; r += gridDim.x) {
+    if (!row_mask[r]) continue;
+    const int64_t dr = row_offsets[r];
+    if (dr >= dst_rows) continue;
+    const uint4* src_ptr = grad_out + r * vecs_per_row;
+    uint4* dst_ptr = out + dr * vecs_per_row;
+    for (int64_t v = threadIdx.x; v < vecs_per_row; v += blockDim.x) {
+      dst_ptr[v] = src_ptr[v];
+    }
+  }
+}
+
+template <typename T>
+__global__ void MsbRowsScalarKernel(
+    const T* __restrict__ grad_out,
+    const bool* __restrict__ row_mask,
+    const int64_t* __restrict__ row_offsets,
+    T* __restrict__ out,
+    int64_t num_rows,
+    int64_t row_elems,
+    int64_t dst_rows) {
+  for (int64_t r = blockIdx.x; r < num_rows; r += gridDim.x) {
+    if (!row_mask[r]) continue;
+    const int64_t dr = row_offsets[r];
+    if (dr >= dst_rows) continue;
+    const T* src_ptr = grad_out + r * row_elems;
+    T* dst_ptr = out + dr * row_elems;
+    for (int64_t c = threadIdx.x; c < row_elems; c += blockDim.x) {
+      dst_ptr[c] = src_ptr[c];
+    }
+  }
+}
+
+template <typename T>
+__global__ void MsbGeneralKernel(
+    const T* __restrict__ grad_out,
+    const int64_t* __restrict__ flags,
+    const int64_t* __restrict__ offsets,
+    T* __restrict__ out,
+    int64_t n,
+    int64_t dst_numel) {
+  const int64_t stride = int64_t(blockDim.x) * gridDim.x;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    if (flags[i]) {
+      const int64_t off = offsets[i];
+      if (off < dst_numel) {
+        out[off] = grad_out[i];
+      }
+    }
+  }
+}
+
+void MsbExclusiveSumAsync(
+    const at::Tensor& flags, at::Tensor& offsets, cudaStream_t stream) {
+  const int64_t n = flags.numel();
+  if (n == 0) return;
+  size_t temp_bytes = 0;
+  TORCH_CHECK(
+      cub::DeviceScan::ExclusiveSum(
+          nullptr, temp_bytes,
+          flags.const_data_ptr<int64_t>(), offsets.mutable_data_ptr<int64_t>(), n, stream) == cudaSuccess,
+      "masked_scatter_backward: cub ExclusiveSum query failed");
+  auto temp = at::empty({static_cast<int64_t>(std::max<size_t>(temp_bytes, 1))},
+                        flags.options().dtype(at::kByte));
+  TORCH_CHECK(
+      cub::DeviceScan::ExclusiveSum(
+          temp.mutable_data_ptr(), temp_bytes,
+          flags.const_data_ptr<int64_t>(), offsets.mutable_data_ptr<int64_t>(), n, stream) == cudaSuccess,
+      "masked_scatter_backward: cub ExclusiveSum run failed");
+}
+
 at::Tensor MaskedScatterBackwardNvidia(
     const at::Tensor& grad_output,
     const at::Tensor& mask,
@@ -481,16 +569,87 @@ at::Tensor MaskedScatterBackwardNvidia(
     return at::zeros(sizes, grad_output.options());
   }
   const auto bool_mask = mask.scalar_type() == at::kBool ? mask : mask.to(at::kBool);
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(grad_output.device().index()));
+  constexpr int kT = 256;
+  auto blocks_for = [](int64_t n) -> int {
+    return static_cast<int>(std::min<int64_t>((n + kT - 1) / kT, 65535));
+  };
+
+  // Zero-host-sync row-broadcast fast path.
+  const bool mask_last_uniform =
+      (bool_mask.dim() == 0) ||
+      (bool_mask.size(-1) == 1) ||
+      (bool_mask.stride(-1) == 0);
+  if (grad_output.dim() >= 2 && mask_last_uniform && grad_output.size(-1) > 1 &&
+      bool_mask.dim() <= grad_output.dim() &&
+      at::is_expandable_to(bool_mask.sizes(), grad_output.sizes()) &&
+      (numel % grad_output.size(-1) == 0)) {
+    const int64_t D = grad_output.size(-1);
+    auto g = grad_output.contiguous();
+    const int64_t R = g.numel() / D;
+    const int64_t dst_rows = numel / D;
+    at::Tensor m_lead = (bool_mask.dim() > 0) ? bool_mask.select(-1, 0) : bool_mask;
+    std::vector<int64_t> row_shape(g.sizes().begin(), g.sizes().end() - 1);
+    auto row_mask = m_lead.expand(row_shape).contiguous().view({R});
+    auto idx_opts = g.options().dtype(at::kLong);
+    auto flags = at::empty({R}, idx_opts);
+    MsbTruthyFlagsKernel<<<blocks_for(R), kT, 0, stream>>>(
+        row_mask.const_data_ptr<bool>(), flags.mutable_data_ptr<int64_t>(), R);
+    auto offsets = at::empty({R}, idx_opts);
+    MsbExclusiveSumAsync(flags, offsets, stream);
+    auto out = at::zeros({numel}, g.options());
+    const int64_t row_bytes = D * static_cast<int64_t>(g.element_size());
+    const int blocks = static_cast<int>(std::min<int64_t>(R, 65535));
+    if ((row_bytes & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(g.const_data_ptr()) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(out.mutable_data_ptr()) & 15u) == 0) {
+      const int64_t vecs = row_bytes >> 4;
+      const int threads = (vecs <= 128) ? 128 : 256;
+      MsbRowsVec16Kernel<<<blocks, threads, 0, stream>>>(
+          static_cast<const uint4*>(g.const_data_ptr()),
+          row_mask.const_data_ptr<bool>(),
+          offsets.const_data_ptr<int64_t>(),
+          static_cast<uint4*>(out.mutable_data_ptr()),
+          R, vecs, dst_rows);
+    } else {
+      AT_DISPATCH_ALL_TYPES_AND3(
+          at::kHalf, at::kBFloat16, at::kBool, g.scalar_type(),
+          "flagos_nvidia_masked_scatter_bwd_rows", [&] {
+            MsbRowsScalarKernel<scalar_t><<<blocks, kT, 0, stream>>>(
+                g.const_data_ptr<scalar_t>(),
+                row_mask.const_data_ptr<bool>(),
+                offsets.const_data_ptr<int64_t>(),
+                out.mutable_data_ptr<scalar_t>(),
+                R, D, dst_rows);
+          });
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess, "masked_scatter_backward_rows failed");
+    return out.view(sizes);
+  }
+
+  // Zero-host-sync general fallback.
   auto bcast = at::broadcast_tensors({grad_output, bool_mask});
-  auto selected = bcast[0].contiguous().masked_select(bcast[1].contiguous());
-  if (selected.numel() == numel) {
-    return selected.view(sizes);
-  }
-  auto out = at::zeros({numel}, grad_output.options());
-  const int64_t copy_n = std::min<int64_t>(selected.numel(), numel);
-  if (copy_n > 0) {
-    out.narrow(0, 0, copy_n).copy_(selected.narrow(0, 0, copy_n));
-  }
+  auto g = bcast[0].contiguous();
+  auto m = bcast[1].contiguous();
+  const int64_t n = g.numel();
+  auto idx_opts = g.options().dtype(at::kLong);
+  auto flags = at::empty({n}, idx_opts);
+  MsbTruthyFlagsKernel<<<blocks_for(n), kT, 0, stream>>>(
+      m.const_data_ptr<bool>(), flags.mutable_data_ptr<int64_t>(), n);
+  auto offsets = at::empty({n}, idx_opts);
+  MsbExclusiveSumAsync(flags, offsets, stream);
+  auto out = at::zeros({numel}, g.options());
+  AT_DISPATCH_ALL_TYPES_AND3(
+      at::kHalf, at::kBFloat16, at::kBool, g.scalar_type(),
+      "flagos_nvidia_masked_scatter_bwd", [&] {
+        MsbGeneralKernel<scalar_t><<<blocks_for(n), kT, 0, stream>>>(
+            g.const_data_ptr<scalar_t>(),
+            flags.const_data_ptr<int64_t>(),
+            offsets.const_data_ptr<int64_t>(),
+            out.mutable_data_ptr<scalar_t>(),
+            n, numel);
+      });
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "masked_scatter_backward failed");
   return out.view(sizes);
 }
 
