@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 
 namespace flagos::nvidia {
@@ -1100,6 +1101,598 @@ __global__ void __launch_bounds__(128, 3) FlashAttnTf32BwdDkDvD64Kernel(
 #endif
 }
 
+
+// ============================================================================
+// True IEEE FP32 (23-bit mantissa FFMA, exact expf/logf, ZERO TF32 truncation)
+// O(N)-memory FlashAttention-2 forward & zero-atomic backward (D == 64).
+// Required for ill-conditioned FP32 attention (e.g., ORCA-Delta mu128 Teacher
+// FDM where Q@K^T/sqrt(64) reaches ~8.8e5 and 10-bit TF32 causes >10% bwd err).
+// ============================================================================
+
+__device__ __forceinline__ float SubWarp8ReduceMax(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+  return v;
+}
+
+__device__ __forceinline__ float SubWarp8ReduceSum(float v) {
+  v += __shfl_xor_sync(0xffffffffu, v, 4);
+  v += __shfl_xor_sync(0xffffffffu, v, 2);
+  v += __shfl_xor_sync(0xffffffffu, v, 1);
+  return v;
+}
+
+// True IEEE FP32 Forward (D == 64, non-causal, no mask).
+// Grid: (ceil(Sq / 64), B * H), Block: 128 threads (16 row-groups x 8 col-lanes).
+// Static SMEM: (64*68 + 32*68 + 32*68 + 64*36) * 4 = 44,032 B (< 48 KB).
+__global__ void __launch_bounds__(128, 3) FlashAttnFp32FwdD64Kernel(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ O,
+    float* __restrict__ LSE,
+    int64_t Sq, int64_t Sk,
+    float scale) {
+  constexpr int kBr = 64;
+  constexpr int kBc = 32;
+  constexpr int kD = 64;
+  constexpr int kDStride = 68;
+  constexpr int kPStride = 36;
+
+  __shared__ float sQ[kBr][kDStride];
+  __shared__ float sK[kBc][kDStride];
+  __shared__ float sV[kBc][kDStride];
+  __shared__ float sP[kBr][kPStride];
+
+  const int tid = threadIdx.x;
+  const int ty = tid >> 3;  // 0..15
+  const int tx = tid & 7;   // 0..7 (8 contiguous lanes in same warp)
+
+  const int64_t bh = blockIdx.y;
+  const int64_t q_block = static_cast<int64_t>(blockIdx.x) * kBr;
+
+  const float* q_base = Q + bh * Sq * kD;
+  const float* k_base = K + bh * Sk * kD;
+  const float* v_base = V + bh * Sk * kD;
+  float* o_base = O + bh * Sq * kD;
+  float* lse_base = LSE + bh * Sq;
+
+  const int load_r = tid >> 4;        // 0..7
+  const int load_c = (tid & 15) * 4;  // 0, 4, ..., 60
+
+  // Load Q tile [64, 64] once
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    const int r = load_r + step * 8;
+    const int64_t q_idx = q_block + r;
+    if (q_idx < Sq) {
+      const float4 qf = *reinterpret_cast<const float4*>(q_base + q_idx * kD + load_c);
+      sQ[r][load_c + 0] = qf.x;
+      sQ[r][load_c + 1] = qf.y;
+      sQ[r][load_c + 2] = qf.z;
+      sQ[r][load_c + 3] = qf.w;
+    } else {
+      sQ[r][load_c + 0] = 0.0f;
+      sQ[r][load_c + 1] = 0.0f;
+      sQ[r][load_c + 2] = 0.0f;
+      sQ[r][load_c + 3] = 0.0f;
+    }
+  }
+
+  float m_i[4];
+  float l_i[4];
+  float o_acc[4][8];
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri) {
+    m_i[ri] = -INFINITY;
+    l_i[ri] = 0.0f;
+    #pragma unroll
+    for (int di = 0; di < 8; ++di) o_acc[ri][di] = 0.0f;
+  }
+
+  for (int64_t j = 0; j < Sk; j += kBc) {
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int r = load_r + step * 8;
+      const int64_t kv_idx = j + r;
+      if (kv_idx < Sk) {
+        const float4 kf = *reinterpret_cast<const float4*>(k_base + kv_idx * kD + load_c);
+        const float4 vf = *reinterpret_cast<const float4*>(v_base + kv_idx * kD + load_c);
+        sK[r][load_c + 0] = kf.x; sK[r][load_c + 1] = kf.y;
+        sK[r][load_c + 2] = kf.z; sK[r][load_c + 3] = kf.w;
+        sV[r][load_c + 0] = vf.x; sV[r][load_c + 1] = vf.y;
+        sV[r][load_c + 2] = vf.z; sV[r][load_c + 3] = vf.w;
+      } else {
+        sK[r][load_c + 0] = 0.0f; sK[r][load_c + 1] = 0.0f;
+        sK[r][load_c + 2] = 0.0f; sK[r][load_c + 3] = 0.0f;
+        sV[r][load_c + 0] = 0.0f; sV[r][load_c + 1] = 0.0f;
+        sV[r][load_c + 2] = 0.0f; sV[r][load_c + 3] = 0.0f;
+      }
+    }
+    __syncthreads();
+
+    // S = Q @ K^T (4x4 FP32 FFMA outer product per thread)
+    float s_acc[4][4];
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri)
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci)
+        s_acc[ri][ci] = 0.0f;
+
+    #pragma unroll
+    for (int kd = 0; kd < kD; ++kd) {
+      float qv[4];
+      float kv[4];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) qv[ri] = sQ[ty + ri * 16][kd];
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) kv[ci] = sK[tx + ci * 8][kd];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci)
+          s_acc[ri][ci] = fmaf(qv[ri], kv[ci], s_acc[ri][ci]);
+    }
+
+    // Online softmax (exact IEEE FP32 natural log)
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+      const int r_loc = ty + ri * 16;
+      float tile_max = -INFINITY;
+      float s_scaled[4];
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const int c_loc = tx + ci * 8;
+        const float sv = (j + c_loc < Sk) ? (s_acc[ri][ci] * scale) : -INFINITY;
+        s_scaled[ci] = sv;
+        tile_max = fmaxf(tile_max, sv);
+      }
+      tile_max = SubWarp8ReduceMax(tile_max);
+      const float m_old = m_i[ri];
+      const float m_new = fmaxf(m_old, tile_max);
+      const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+
+      float tile_sum = 0.0f;
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const int c_loc = tx + ci * 8;
+        const float pv = (j + c_loc < Sk && m_new > -INFINITY) ? expf(s_scaled[ci] - m_new) : 0.0f;
+        sP[r_loc][c_loc] = pv;
+        tile_sum += pv;
+      }
+      tile_sum = SubWarp8ReduceSum(tile_sum);
+      l_i[ri] = l_i[ri] * alpha + tile_sum;
+      m_i[ri] = m_new;
+
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) o_acc[ri][di] *= alpha;
+    }
+    __syncthreads();
+
+    // O += P @ V (4x8 FP32 FFMA per thread)
+    #pragma unroll
+    for (int kc = 0; kc < kBc; ++kc) {
+      float pv[4];
+      float vv[8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) pv[ri] = sP[ty + ri * 16][kc];
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) vv[di] = sV[kc][tx + di * 8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int di = 0; di < 8; ++di)
+          o_acc[ri][di] = fmaf(pv[ri], vv[di], o_acc[ri][di]);
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri) {
+    const int64_t q_row = q_block + ty + ri * 16;
+    if (q_row < Sq) {
+      const float inv_l = (l_i[ri] > 0.0f) ? (1.0f / l_i[ri]) : 0.0f;
+      float* op = o_base + q_row * kD;
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        op[tx + di * 8] = o_acc[ri][di] * inv_l;
+      }
+      if (tx == 0) {
+        lse_base[q_row] = m_i[ri] + logf(l_i[ri]);
+      }
+    }
+  }
+}
+
+// True IEEE FP32 Backward Pass 1: dQ (zero-atomic, dynamic SMEM = 61,440 B).
+// Grid: (ceil(Sq / 64), B * H), Block: 128 threads.
+__global__ void __launch_bounds__(128, 3) FlashAttnFp32BwdDqD64Kernel(
+    const float* __restrict__ dO,
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const float* __restrict__ LSE,
+    const float* __restrict__ Delta,
+    float* __restrict__ dQ,
+    int64_t Sq, int64_t Sk,
+    float scale) {
+  constexpr int kBr = 64;
+  constexpr int kBc = 32;
+  constexpr int kD = 64;
+  constexpr int kDStride = 68;
+  constexpr int kPStride = 36;
+
+  extern __shared__ float smem[];
+  float (*sQ)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem);
+  float (*sDO)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + kBr * kDStride);
+  float (*sK)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + 2 * kBr * kDStride);
+  float (*sV)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + (2 * kBr + kBc) * kDStride);
+  float (*sDS)[kPStride] = reinterpret_cast<float (*)[kPStride]>(smem + (2 * kBr + 2 * kBc) * kDStride);
+
+  const int tid = threadIdx.x;
+  const int ty = tid >> 3;
+  const int tx = tid & 7;
+
+  const int64_t bh = blockIdx.y;
+  const int64_t q_block = static_cast<int64_t>(blockIdx.x) * kBr;
+
+  const float* q_base = Q + bh * Sq * kD;
+  const float* do_base = dO + bh * Sq * kD;
+  const float* k_base = K + bh * Sk * kD;
+  const float* v_base = V + bh * Sk * kD;
+  const float* lse_base = LSE + bh * Sq;
+  const float* delta_base = Delta + bh * Sq;
+  float* dq_base = dQ + bh * Sq * kD;
+
+  const int load_r = tid >> 4;
+  const int load_c = (tid & 15) * 4;
+
+  // Load Q and dO tiles [64, 64] once
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    const int r = load_r + step * 8;
+    const int64_t q_idx = q_block + r;
+    if (q_idx < Sq) {
+      const float4 qf = *reinterpret_cast<const float4*>(q_base + q_idx * kD + load_c);
+      const float4 dof = *reinterpret_cast<const float4*>(do_base + q_idx * kD + load_c);
+      sQ[r][load_c + 0] = qf.x; sQ[r][load_c + 1] = qf.y;
+      sQ[r][load_c + 2] = qf.z; sQ[r][load_c + 3] = qf.w;
+      sDO[r][load_c + 0] = dof.x; sDO[r][load_c + 1] = dof.y;
+      sDO[r][load_c + 2] = dof.z; sDO[r][load_c + 3] = dof.w;
+    } else {
+      sQ[r][load_c + 0] = 0.0f; sQ[r][load_c + 1] = 0.0f;
+      sQ[r][load_c + 2] = 0.0f; sQ[r][load_c + 3] = 0.0f;
+      sDO[r][load_c + 0] = 0.0f; sDO[r][load_c + 1] = 0.0f;
+      sDO[r][load_c + 2] = 0.0f; sDO[r][load_c + 3] = 0.0f;
+    }
+  }
+
+  float lse_r[4];
+  float delta_r[4];
+  float dq_acc[4][8];
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri) {
+    const int64_t q_row = q_block + ty + ri * 16;
+    lse_r[ri] = (q_row < Sq) ? lse_base[q_row] : 0.0f;
+    delta_r[ri] = (q_row < Sq) ? delta_base[q_row] : 0.0f;
+    #pragma unroll
+    for (int di = 0; di < 8; ++di) dq_acc[ri][di] = 0.0f;
+  }
+
+  for (int64_t j = 0; j < Sk; j += kBc) {
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int r = load_r + step * 8;
+      const int64_t kv_idx = j + r;
+      if (kv_idx < Sk) {
+        const float4 kf = *reinterpret_cast<const float4*>(k_base + kv_idx * kD + load_c);
+        const float4 vf = *reinterpret_cast<const float4*>(v_base + kv_idx * kD + load_c);
+        sK[r][load_c + 0] = kf.x; sK[r][load_c + 1] = kf.y;
+        sK[r][load_c + 2] = kf.z; sK[r][load_c + 3] = kf.w;
+        sV[r][load_c + 0] = vf.x; sV[r][load_c + 1] = vf.y;
+        sV[r][load_c + 2] = vf.z; sV[r][load_c + 3] = vf.w;
+      } else {
+        sK[r][load_c + 0] = 0.0f; sK[r][load_c + 1] = 0.0f;
+        sK[r][load_c + 2] = 0.0f; sK[r][load_c + 3] = 0.0f;
+        sV[r][load_c + 0] = 0.0f; sV[r][load_c + 1] = 0.0f;
+        sV[r][load_c + 2] = 0.0f; sV[r][load_c + 3] = 0.0f;
+      }
+    }
+    __syncthreads();
+
+    float s_acc[4][4];
+    float dp_acc[4][4];
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri)
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        s_acc[ri][ci] = 0.0f;
+        dp_acc[ri][ci] = 0.0f;
+      }
+
+    #pragma unroll
+    for (int kd = 0; kd < kD; ++kd) {
+      float qv[4], kv[4], dov[4], vv[4];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) {
+        qv[ri] = sQ[ty + ri * 16][kd];
+        dov[ri] = sDO[ty + ri * 16][kd];
+      }
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        kv[ci] = sK[tx + ci * 8][kd];
+        vv[ci] = sV[tx + ci * 8][kd];
+      }
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+          s_acc[ri][ci] = fmaf(qv[ri], kv[ci], s_acc[ri][ci]);
+          dp_acc[ri][ci] = fmaf(dov[ri], vv[ci], dp_acc[ri][ci]);
+        }
+    }
+
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+      const int r_loc = ty + ri * 16;
+      const int64_t q_row = q_block + r_loc;
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const int c_loc = tx + ci * 8;
+        const float pv = (q_row < Sq && j + c_loc < Sk)
+                             ? expf(s_acc[ri][ci] * scale - lse_r[ri])
+                             : 0.0f;
+        sDS[r_loc][c_loc] = pv * (dp_acc[ri][ci] - delta_r[ri]);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int kc = 0; kc < kBc; ++kc) {
+      float dsv[4];
+      float kv[8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) dsv[ri] = sDS[ty + ri * 16][kc];
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) kv[di] = sK[kc][tx + di * 8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int di = 0; di < 8; ++di)
+          dq_acc[ri][di] = fmaf(dsv[ri], kv[di], dq_acc[ri][di]);
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri) {
+    const int64_t q_row = q_block + ty + ri * 16;
+    if (q_row < Sq) {
+      float* dqp = dq_base + q_row * kD;
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        dqp[tx + di * 8] = dq_acc[ri][di] * scale;
+      }
+    }
+  }
+}
+
+// True IEEE FP32 Backward Pass 2: dK and dV (zero-atomic, dynamic SMEM = 61,696 B).
+// Grid: (ceil(Sk / 64), B * H), Block: 128 threads.
+__global__ void __launch_bounds__(128, 3) FlashAttnFp32BwdDkDvD64Kernel(
+    const float* __restrict__ dO,
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const float* __restrict__ LSE,
+    const float* __restrict__ Delta,
+    float* __restrict__ dK,
+    float* __restrict__ dV,
+    int64_t Sq, int64_t Sk,
+    float scale) {
+  constexpr int kBc = 64;
+  constexpr int kBr = 32;
+  constexpr int kD = 64;
+  constexpr int kDStride = 68;
+  constexpr int kPStride = 36;
+
+  extern __shared__ float smem[];
+  float (*sK)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem);
+  float (*sV)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + kBc * kDStride);
+  float (*sQ)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + 2 * kBc * kDStride);
+  float (*sDO)[kDStride] = reinterpret_cast<float (*)[kDStride]>(smem + (2 * kBc + kBr) * kDStride);
+  float (*sP)[kPStride] = reinterpret_cast<float (*)[kPStride]>(smem + (2 * kBc + 2 * kBr) * kDStride);
+  float* sLSE = smem + (2 * kBc + 2 * kBr) * kDStride + kBc * kPStride;
+  float* sDelta = sLSE + kBr;
+
+  const int tid = threadIdx.x;
+  const int ty = tid >> 3;
+  const int tx = tid & 7;
+
+  const int64_t bh = blockIdx.y;
+  const int64_t kv_block = static_cast<int64_t>(blockIdx.x) * kBc;
+
+  const float* q_base = Q + bh * Sq * kD;
+  const float* do_base = dO + bh * Sq * kD;
+  const float* k_base = K + bh * Sk * kD;
+  const float* v_base = V + bh * Sk * kD;
+  const float* lse_base = LSE + bh * Sq;
+  const float* delta_base = Delta + bh * Sq;
+  float* dk_base = dK + bh * Sk * kD;
+  float* dv_base = dV + bh * Sk * kD;
+
+  const int load_r = tid >> 4;
+  const int load_c = (tid & 15) * 4;
+
+  // Load K and V tiles [64, 64] once
+  #pragma unroll
+  for (int step = 0; step < 8; ++step) {
+    const int r = load_r + step * 8;
+    const int64_t kv_idx = kv_block + r;
+    if (kv_idx < Sk) {
+      const float4 kf = *reinterpret_cast<const float4*>(k_base + kv_idx * kD + load_c);
+      const float4 vf = *reinterpret_cast<const float4*>(v_base + kv_idx * kD + load_c);
+      sK[r][load_c + 0] = kf.x; sK[r][load_c + 1] = kf.y;
+      sK[r][load_c + 2] = kf.z; sK[r][load_c + 3] = kf.w;
+      sV[r][load_c + 0] = vf.x; sV[r][load_c + 1] = vf.y;
+      sV[r][load_c + 2] = vf.z; sV[r][load_c + 3] = vf.w;
+    } else {
+      sK[r][load_c + 0] = 0.0f; sK[r][load_c + 1] = 0.0f;
+      sK[r][load_c + 2] = 0.0f; sK[r][load_c + 3] = 0.0f;
+      sV[r][load_c + 0] = 0.0f; sV[r][load_c + 1] = 0.0f;
+      sV[r][load_c + 2] = 0.0f; sV[r][load_c + 3] = 0.0f;
+    }
+  }
+
+  float dk_acc[4][8];
+  float dv_acc[4][8];
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri)
+    #pragma unroll
+    for (int di = 0; di < 8; ++di) {
+      dk_acc[ri][di] = 0.0f;
+      dv_acc[ri][di] = 0.0f;
+    }
+
+  for (int64_t i = 0; i < Sq; i += kBr) {
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int r = load_r + step * 8;
+      const int64_t q_idx = i + r;
+      if (q_idx < Sq) {
+        const float4 qf = *reinterpret_cast<const float4*>(q_base + q_idx * kD + load_c);
+        const float4 dof = *reinterpret_cast<const float4*>(do_base + q_idx * kD + load_c);
+        sQ[r][load_c + 0] = qf.x; sQ[r][load_c + 1] = qf.y;
+        sQ[r][load_c + 2] = qf.z; sQ[r][load_c + 3] = qf.w;
+        sDO[r][load_c + 0] = dof.x; sDO[r][load_c + 1] = dof.y;
+        sDO[r][load_c + 2] = dof.z; sDO[r][load_c + 3] = dof.w;
+      } else {
+        sQ[r][load_c + 0] = 0.0f; sQ[r][load_c + 1] = 0.0f;
+        sQ[r][load_c + 2] = 0.0f; sQ[r][load_c + 3] = 0.0f;
+        sDO[r][load_c + 0] = 0.0f; sDO[r][load_c + 1] = 0.0f;
+        sDO[r][load_c + 2] = 0.0f; sDO[r][load_c + 3] = 0.0f;
+      }
+    }
+    if (tid < kBr) {
+      const int64_t q_idx = i + tid;
+      sLSE[tid] = (q_idx < Sq) ? lse_base[q_idx] : 0.0f;
+      sDelta[tid] = (q_idx < Sq) ? delta_base[q_idx] : 0.0f;
+    }
+    __syncthreads();
+
+    float st_acc[4][4];
+    float dpt_acc[4][4];
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri)
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        st_acc[ri][ci] = 0.0f;
+        dpt_acc[ri][ci] = 0.0f;
+      }
+
+    #pragma unroll
+    for (int kd = 0; kd < kD; ++kd) {
+      float kv[4], vv[4], qv[4], dov[4];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) {
+        kv[ri] = sK[ty + ri * 16][kd];
+        vv[ri] = sV[ty + ri * 16][kd];
+      }
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        qv[ci] = sQ[tx + ci * 8][kd];
+        dov[ci] = sDO[tx + ci * 8][kd];
+      }
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int ci = 0; ci < 4; ++ci) {
+          st_acc[ri][ci] = fmaf(kv[ri], qv[ci], st_acc[ri][ci]);
+          dpt_acc[ri][ci] = fmaf(vv[ri], dov[ci], dpt_acc[ri][ci]);
+        }
+    }
+
+    // Store P^T into sP, compute dV += P^T @ dO
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+      const int r_loc = ty + ri * 16;
+      const int64_t kv_row = kv_block + r_loc;
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const int c_loc = tx + ci * 8;
+        const float pv = (kv_row < Sk && i + c_loc < Sq)
+                             ? expf(st_acc[ri][ci] * scale - sLSE[c_loc])
+                             : 0.0f;
+        st_acc[ri][ci] = pv;
+        sP[r_loc][c_loc] = pv;
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int kq = 0; kq < kBr; ++kq) {
+      float pv[4], dov[8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) pv[ri] = sP[ty + ri * 16][kq];
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) dov[di] = sDO[kq][tx + di * 8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int di = 0; di < 8; ++di)
+          dv_acc[ri][di] = fmaf(pv[ri], dov[di], dv_acc[ri][di]);
+    }
+    __syncthreads();
+
+    // Overwrite sP with dS^T = P^T * (dP^T - Delta[q]), compute dK += dS^T @ Q
+    #pragma unroll
+    for (int ri = 0; ri < 4; ++ri) {
+      const int r_loc = ty + ri * 16;
+      #pragma unroll
+      for (int ci = 0; ci < 4; ++ci) {
+        const int c_loc = tx + ci * 8;
+        sP[r_loc][c_loc] = st_acc[ri][ci] * (dpt_acc[ri][ci] - sDelta[c_loc]);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int kq = 0; kq < kBr; ++kq) {
+      float dsv[4], qv[8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri) dsv[ri] = sP[ty + ri * 16][kq];
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) qv[di] = sQ[kq][tx + di * 8];
+      #pragma unroll
+      for (int ri = 0; ri < 4; ++ri)
+        #pragma unroll
+        for (int di = 0; di < 8; ++di)
+          dk_acc[ri][di] = fmaf(dsv[ri], qv[di], dk_acc[ri][di]);
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int ri = 0; ri < 4; ++ri) {
+    const int64_t kv_row = kv_block + ty + ri * 16;
+    if (kv_row < Sk) {
+      float* dkp = dk_base + kv_row * kD;
+      float* dvp = dv_base + kv_row * kD;
+      #pragma unroll
+      for (int di = 0; di < 8; ++di) {
+        dkp[tx + di * 8] = dk_acc[ri][di] * scale;
+        dvp[tx + di * 8] = dv_acc[ri][di];
+      }
+    }
+  }
+}
+
+bool UseFdmTf32FastPath() {
+  const char* env = std::getenv("FLAGOS_FDM_ALLOW_TF32");
+  return env != nullptr && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
+}
+
 }  // namespace
 
 std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
@@ -1126,14 +1719,21 @@ std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
   const c10::OptionalDeviceGuard guard(q.device());
   auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(q.device().index()));
   const dim3 grid(static_cast<unsigned int>((Sq + 63) / 64), static_cast<unsigned int>(B * H));
-  FlashAttnTf32FwdD64Kernel<false, false><<<grid, 128, 0, stream>>>(
-      q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
-      nullptr, out.mutable_data_ptr<float>(), lse.mutable_data_ptr<float>(),
-      H, Sq, Sk,
-      q.stride(0), q.stride(1), q.stride(2),
-      k.stride(0), k.stride(1), k.stride(2),
-      v.stride(0), v.stride(1), v.stride(2),
-      0, 0, 0, 0, static_cast<float>(scale));
+  if (UseFdmTf32FastPath()) {
+    FlashAttnTf32FwdD64Kernel<false, false><<<grid, 128, 0, stream>>>(
+        q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        nullptr, out.mutable_data_ptr<float>(), lse.mutable_data_ptr<float>(),
+        H, Sq, Sk,
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        v.stride(0), v.stride(1), v.stride(2),
+        0, 0, 0, 0, static_cast<float>(scale));
+  } else {
+    FlashAttnFp32FwdD64Kernel<<<grid, 128, 0, stream>>>(
+        q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        out.mutable_data_ptr<float>(), lse.mutable_data_ptr<float>(),
+        Sq, Sk, static_cast<float>(scale));
+  }
   auto err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "FlashAttnTf32D64Fwd failed: ", cudaGetErrorString(err));
   return {out, lse};
@@ -1172,19 +1772,49 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
       delta.mutable_data_ptr<float>(), total_rows);
 
   const dim3 grid_q(static_cast<unsigned int>((Sq + 63) / 64), static_cast<unsigned int>(B * H));
-  FlashAttnTf32BwdDqD64Kernel<<<grid_q, 128, 0, stream>>>(
-      dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
-      k.const_data_ptr<float>(), v.const_data_ptr<float>(),
-      lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
-      dq.mutable_data_ptr<float>(), Sq, Sk, static_cast<float>(scale));
-
   const dim3 grid_kv(static_cast<unsigned int>((Sk + 63) / 64), static_cast<unsigned int>(B * H));
-  FlashAttnTf32BwdDkDvD64Kernel<<<grid_kv, 128, 0, stream>>>(
-      dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
-      k.const_data_ptr<float>(), v.const_data_ptr<float>(),
-      lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
-      dk.mutable_data_ptr<float>(), dv.mutable_data_ptr<float>(),
-      Sq, Sk, static_cast<float>(scale));
+
+  if (UseFdmTf32FastPath()) {
+    FlashAttnTf32BwdDqD64Kernel<<<grid_q, 128, 0, stream>>>(
+        dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
+        k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
+        dq.mutable_data_ptr<float>(), Sq, Sk, static_cast<float>(scale));
+
+    FlashAttnTf32BwdDkDvD64Kernel<<<grid_kv, 128, 0, stream>>>(
+        dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
+        k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
+        dk.mutable_data_ptr<float>(), dv.mutable_data_ptr<float>(),
+        Sq, Sk, static_cast<float>(scale));
+  } else {
+    constexpr size_t kDqSmemBytes = (2 * 64 * 68 + 2 * 32 * 68 + 64 * 36) * sizeof(float);
+    constexpr size_t kDkDvSmemBytes = (2 * 64 * 68 + 2 * 32 * 68 + 64 * 36 + 64) * sizeof(float);
+    static bool smem_inited = false;
+    if (!smem_inited) {
+      cudaFuncSetAttribute(
+          FlashAttnFp32BwdDqD64Kernel,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kDqSmemBytes));
+      cudaFuncSetAttribute(
+          FlashAttnFp32BwdDkDvD64Kernel,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kDkDvSmemBytes));
+      smem_inited = true;
+    }
+    FlashAttnFp32BwdDqD64Kernel<<<grid_q, 128, kDqSmemBytes, stream>>>(
+        dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
+        k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
+        dq.mutable_data_ptr<float>(), Sq, Sk, static_cast<float>(scale));
+
+    FlashAttnFp32BwdDkDvD64Kernel<<<grid_kv, 128, kDkDvSmemBytes, stream>>>(
+        dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
+        k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(),
+        dk.mutable_data_ptr<float>(), dv.mutable_data_ptr<float>(),
+        Sq, Sk, static_cast<float>(scale));
+  }
 
   auto err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "FlashAttnTf32D64Bwd failed: ", cudaGetErrorString(err));
