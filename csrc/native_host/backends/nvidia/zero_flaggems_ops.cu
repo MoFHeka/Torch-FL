@@ -3399,4 +3399,680 @@ at::Tensor ScatterReduceTwoNvidia(
   TORCH_CHECK(false, "NVIDIA scatter_reduce.two: unsupported reduce=", reduce);
 }
 
+
+// =====================================================================
+// Mix14 RGBD / MoGe / Body Model Bank Native CUDA Kernels
+// =====================================================================
+namespace {
+
+template <typename T>
+__device__ __forceinline__ float ToF32(T v) {
+  return static_cast<float>(v);
+}
+template <>
+__device__ __forceinline__ float ToF32<at::Half>(at::Half v) {
+  return __half2float(*reinterpret_cast<const __half*>(&v));
+}
+template <>
+__device__ __forceinline__ float ToF32<at::BFloat16>(at::BFloat16 v) {
+  return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&v));
+}
+
+template <typename T>
+__device__ __forceinline__ T FromF32(float v) {
+  return static_cast<T>(v);
+}
+template <>
+__device__ __forceinline__ at::Half FromF32<at::Half>(float v) {
+  __half h = __float2half_rn(v);
+  return *reinterpret_cast<at::Half*>(&h);
+}
+template <>
+__device__ __forceinline__ at::BFloat16 FromF32<at::BFloat16>(float v) {
+  __nv_bfloat16 b = __float2bfloat16_rn(v);
+  return *reinterpret_cast<at::BFloat16*>(&b);
+}
+
+// 1) replication_pad2d (supports 3D [C,H,W] or 4D [N,C,H,W])
+template <typename T>
+__global__ void ReplicationPad2dKernel(
+    const T* __restrict__ in, T* __restrict__ out,
+    int64_t NC, int64_t H, int64_t W,
+    int64_t oH, int64_t oW,
+    int64_t pad_l, int64_t pad_t) {
+  int64_t total = NC * oH * oW;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+    int64_t ow = idx % oW;
+    int64_t tmp = idx / oW;
+    int64_t oh = tmp % oH;
+    int64_t nc = tmp / oH;
+    int64_t ih = oh - pad_t;
+    int64_t iw = ow - pad_l;
+    if (ih < 0) ih = 0; else if (ih >= H) ih = H - 1;
+    if (iw < 0) iw = 0; else if (iw >= W) iw = W - 1;
+    out[idx] = in[(nc * H + ih) * W + iw];
+  }
+}
+
+// 2) upsample_nearest2d (exact PyTorch nearest mapping)
+template <typename T>
+__global__ void UpsampleNearest2dKernel(
+    const T* __restrict__ in, T* __restrict__ out,
+    int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    float scale_h, float scale_w) {
+  int64_t total = NC * oH * oW;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+    int64_t ow = idx % oW;
+    int64_t tmp = idx / oW;
+    int64_t oh = tmp % oH;
+    int64_t nc = tmp / oH;
+    int64_t ih = min(static_cast<int64_t>(floorf(static_cast<float>(oh) * scale_h)), H - 1);
+    int64_t iw = min(static_cast<int64_t>(floorf(static_cast<float>(ow) * scale_w)), W - 1);
+    out[idx] = in[(nc * H + ih) * W + iw];
+  }
+}
+
+__device__ __forceinline__ float AreaPixelComputeSourceIndex(
+    float scale, int64_t dst_index, bool align_corners) {
+  if (align_corners) {
+    return scale * static_cast<float>(dst_index);
+  }
+  float src_idx = scale * (static_cast<float>(dst_index) + 0.5f) - 0.5f;
+  return src_idx < 0.0f ? 0.0f : src_idx;
+}
+
+__device__ __forceinline__ float AreaPixelComputeSourceIndexUnclamped(
+    float scale, int64_t dst_index, bool align_corners) {
+  if (align_corners) {
+    return scale * static_cast<float>(dst_index);
+  }
+  return scale * (static_cast<float>(dst_index) + 0.5f) - 0.5f;
+}
+
+// 3) upsample_bilinear2d (exact PyTorch bilinear)
+template <typename T>
+__global__ void UpsampleBilinear2dKernel(
+    const T* __restrict__ in, T* __restrict__ out,
+    int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    float rheight, float rwidth, bool align_corners) {
+  int64_t total = NC * oH * oW;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+    int64_t ow = idx % oW;
+    int64_t tmp = idx / oW;
+    int64_t oh = tmp % oH;
+    int64_t nc = tmp / oH;
+    float h1r = AreaPixelComputeSourceIndex(rheight, oh, align_corners);
+    int64_t h1 = static_cast<int64_t>(h1r);
+    int64_t h1p = (h1 < H - 1) ? 1 : 0;
+    float h1lambda = h1r - static_cast<float>(h1);
+    float h0lambda = 1.0f - h1lambda;
+
+    float w1r = AreaPixelComputeSourceIndex(rwidth, ow, align_corners);
+    int64_t w1 = static_cast<int64_t>(w1r);
+    int64_t w1p = (w1 < W - 1) ? 1 : 0;
+    float w1lambda = w1r - static_cast<float>(w1);
+    float w0lambda = 1.0f - w1lambda;
+
+    const T* base = in + nc * H * W;
+    float v00 = ToF32(base[h1 * W + w1]);
+    float v01 = ToF32(base[h1 * W + (w1 + w1p)]);
+    float v10 = ToF32(base[(h1 + h1p) * W + w1]);
+    float v11 = ToF32(base[(h1 + h1p) * W + (w1 + w1p)]);
+    float val = h0lambda * (w0lambda * v00 + w1lambda * v01) +
+                h1lambda * (w0lambda * v10 + w1lambda * v11);
+    out[idx] = FromF32<T>(val);
+  }
+}
+
+// 4) upsample_bicubic2d (exact PyTorch Keys cubic convolution a=-0.75)
+__device__ __forceinline__ float CubicConv1(float x, float A) {
+  return ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f;
+}
+__device__ __forceinline__ float CubicConv2(float x, float A) {
+  return ((A * x - 5.0f * A) * x + 8.0f * A) * x - 4.0f * A;
+}
+__device__ __forceinline__ void GetCubicCoeffs(float s, float coeffs[4]) {
+  constexpr float A = -0.75f;
+  coeffs[0] = CubicConv2(s + 1.0f, A);
+  coeffs[1] = CubicConv1(s, A);
+  coeffs[2] = CubicConv1(1.0f - s, A);
+  coeffs[3] = CubicConv2(2.0f - s, A);
+}
+
+template <typename T>
+__global__ void UpsampleBicubic2dKernel(
+    const T* __restrict__ in, T* __restrict__ out,
+    int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    float rheight, float rwidth, bool align_corners) {
+  int64_t total = NC * oH * oW;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+    int64_t ow = idx % oW;
+    int64_t tmp = idx / oW;
+    int64_t oh = tmp % oH;
+    int64_t nc = tmp / oH;
+    float real_y = AreaPixelComputeSourceIndexUnclamped(rheight, oh, align_corners);
+    float real_x = AreaPixelComputeSourceIndexUnclamped(rwidth, ow, align_corners);
+    int64_t iy = static_cast<int64_t>(floorf(real_y));
+    int64_t ix = static_cast<int64_t>(floorf(real_x));
+    float ty = real_y - static_cast<float>(iy);
+    float tx = real_x - static_cast<float>(ix);
+    float wy[4], wx[4];
+    GetCubicCoeffs(ty, wy);
+    GetCubicCoeffs(tx, wx);
+    const T* base = in + nc * H * W;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int dy = 0; dy < 4; ++dy) {
+      int64_t sy = iy - 1 + dy;
+      if (sy < 0) sy = 0; else if (sy >= H) sy = H - 1;
+      float row_acc = 0.0f;
+      #pragma unroll
+      for (int dx = 0; dx < 4; ++dx) {
+        int64_t sx = ix - 1 + dx;
+        if (sx < 0) sx = 0; else if (sx >= W) sx = W - 1;
+        row_acc += wx[dx] * ToF32(base[sy * W + sx]);
+      }
+      acc += wy[dy] * row_acc;
+    }
+    out[idx] = FromF32<T>(acc);
+  }
+}
+
+// 5) _upsample_bilinear2d_aa (exact PyTorch Pillow-compatible antialiased bilinear tent filter)
+template <typename T>
+__global__ void UpsampleBilinear2dAaKernel(
+    const T* __restrict__ in, T* __restrict__ out,
+    int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    float scale_h, float scale_w, bool align_corners) {
+  const float support_h = (scale_h >= 1.0f) ? scale_h : 1.0f;
+  const float support_w = (scale_w >= 1.0f) ? scale_w : 1.0f;
+  const float invscale_h = 1.0f / support_h;
+  const float invscale_w = 1.0f / support_w;
+  int64_t total = NC * oH * oW;
+  for (int64_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
+    int64_t ow = idx % oW;
+    int64_t tmp = idx / oW;
+    int64_t oh = tmp % oH;
+    int64_t nc = tmp / oH;
+
+    float center_y = align_corners ? (scale_h * static_cast<float>(oh) + 0.5f)
+                                   : (scale_h * (static_cast<float>(oh) + 0.5f));
+    float center_x = align_corners ? (scale_w * static_cast<float>(ow) + 0.5f)
+                                   : (scale_w * (static_cast<float>(ow) + 0.5f));
+
+    int64_t ymin = max(static_cast<int64_t>(0), static_cast<int64_t>(floorf(center_y - support_h + 0.5f)));
+    int64_t ymax = min(H, static_cast<int64_t>(floorf(center_y + support_h + 0.5f)));
+    int64_t xmin = max(static_cast<int64_t>(0), static_cast<int64_t>(floorf(center_x - support_w + 0.5f)));
+    int64_t xmax = min(W, static_cast<int64_t>(floorf(center_x + support_w + 0.5f)));
+
+    const T* base = in + nc * H * W;
+    float sum_val = 0.0f;
+    float sum_w = 0.0f;
+    for (int64_t sy = ymin; sy < ymax; ++sy) {
+      float dy = fabsf((static_cast<float>(sy) + 0.5f - center_y) * invscale_h);
+      float wy = (dy < 1.0f) ? (1.0f - dy) : 0.0f;
+      if (wy == 0.0f) continue;
+      float row_val = 0.0f;
+      float row_w = 0.0f;
+      for (int64_t sx = xmin; sx < xmax; ++sx) {
+        float dx = fabsf((static_cast<float>(sx) + 0.5f - center_x) * invscale_w);
+        float wx = (dx < 1.0f) ? (1.0f - dx) : 0.0f;
+        if (wx == 0.0f) continue;
+        row_val += wx * ToF32(base[sy * W + sx]);
+        row_w += wx;
+      }
+      sum_val += wy * row_val;
+      sum_w += wy * row_w;
+    }
+    float res = (sum_w > 0.0f) ? (sum_val / sum_w) : 0.0f;
+    out[idx] = FromF32<T>(res);
+  }
+}
+
+// 6) smooth_l1_loss & smooth_l1_loss_backward
+template <typename T>
+__global__ void SmoothL1LossElemKernel(
+    const T* __restrict__ self, const T* __restrict__ target, T* __restrict__ out,
+    int64_t n, float beta) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    float z = fabsf(ToF32(self[i]) - ToF32(target[i]));
+    float val = (z < beta) ? (0.5f * z * z / beta) : (z - 0.5f * beta);
+    out[i] = FromF32<T>(val);
+  }
+}
+
+template <typename T>
+__global__ void SmoothL1LossBwdElemKernel(
+    const T* __restrict__ grad_out, const T* __restrict__ self, const T* __restrict__ target,
+    T* __restrict__ grad_in, int64_t n, float beta, float norm_scale, bool scalar_grad) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    float x = ToF32(self[i]) - ToF32(target[i]);
+    float g = ToF32(scalar_grad ? grad_out[0] : grad_out[i]) * norm_scale;
+    float d;
+    if (x < -beta) {
+      d = -g;
+    } else if (x > beta) {
+      d = g;
+    } else {
+      d = (beta > 0.0f) ? (g * x / beta) : 0.0f;
+    }
+    grad_in[i] = FromF32<T>(d);
+  }
+}
+
+// 7) sgn
+template <typename T>
+__global__ void SgnKernel(const T* __restrict__ in, T* __restrict__ out, int64_t n) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    float v = ToF32(in[i]);
+    float r = isnan(v) ? v : ((v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f));
+    out[i] = FromF32<T>(r);
+  }
+}
+
+// 8) index_add_ (float32 atomicAdd on contiguous [outer, dim_size, inner])
+__global__ void IndexAddFloatKernel(
+    float* __restrict__ self, const int64_t* __restrict__ idx,
+    const float* __restrict__ src,
+    int64_t outer, int64_t self_dim, int64_t src_dim, int64_t inner, float alpha) {
+  int64_t total = outer * src_dim * inner;
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
+    int64_t inn = i % inner;
+    int64_t tmp = i / inner;
+    int64_t sd = tmp % src_dim;
+    int64_t out_i = tmp / src_dim;
+    int64_t dst_d = idx[sd];
+    if (dst_d < 0) dst_d += self_dim;
+    if (dst_d >= 0 && dst_d < self_dim) {
+      atomicAdd(&self[(out_i * self_dim + dst_d) * inner + inn], src[i] * alpha);
+    }
+  }
+}
+
+// 9) linalg_inv_ex (batched Gauss-Jordan with partial pivoting in FP64 for small N<=32)
+__global__ void BatchedSmallInvKernel(
+    const float* __restrict__ A, float* __restrict__ inv, int32_t* __restrict__ info,
+    int64_t batches, int N) {
+  int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= batches) return;
+  double M[32][64];
+  const float* src = A + b * N * N;
+  for (int r = 0; r < N; ++r) {
+    for (int c = 0; c < N; ++c) {
+      M[r][c] = static_cast<double>(src[r * N + c]);
+      M[r][N + c] = (r == c) ? 1.0 : 0.0;
+    }
+  }
+  int32_t err = 0;
+  for (int col = 0; col < N; ++col) {
+    int piv = col;
+    double best = fabs(M[col][col]);
+    for (int r = col + 1; r < N; ++r) {
+      double v = fabs(M[r][col]);
+      if (v > best) { best = v; piv = r; }
+    }
+    if (best == 0.0) {
+      err = col + 1;
+      break;
+    }
+    if (piv != col) {
+      for (int c = 0; c < 2 * N; ++c) {
+        double t = M[col][c]; M[col][c] = M[piv][c]; M[piv][c] = t;
+      }
+    }
+    double diag = M[col][col];
+    for (int c = 0; c < 2 * N; ++c) M[col][c] /= diag;
+    for (int r = 0; r < N; ++r) {
+      if (r == col) continue;
+      double factor = M[r][col];
+      if (factor == 0.0) continue;
+      for (int c = 0; c < 2 * N; ++c) M[r][c] -= factor * M[col][c];
+    }
+  }
+  info[b] = err;
+  float* dst = inv + b * N * N;
+  for (int r = 0; r < N; ++r) {
+    for (int c = 0; c < N; ++c) {
+      dst[r * N + c] = static_cast<float>(M[r][N + c]);
+    }
+  }
+}
+
+inline float ComputeScale(int64_t input_size, int64_t output_size, bool align_corners, ::std::optional<double> scale) {
+  if (align_corners) {
+    return (output_size > 1) ? static_cast<float>(input_size - 1) / static_cast<float>(output_size - 1) : 0.0f;
+  }
+  if (scale.has_value() && *scale > 0.0) {
+    return static_cast<float>(1.0 / *scale);
+  }
+  return static_cast<float>(input_size) / static_cast<float>(output_size);
+}
+
+}  // namespace
+
+at::Tensor& ReplicationPad2dOutNvidia(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out) {
+  TORCH_CHECK(padding.size() == 4, "replication_pad2d expects 4 padding values");
+  TORCH_CHECK(self.dim() == 3 || self.dim() == 4, "replication_pad2d expects 3D or 4D tensor");
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  const int64_t pad_l = padding[0], pad_r = padding[1], pad_t = padding[2], pad_b = padding[3];
+  const int64_t H = x.size(-2), W = x.size(-1);
+  const int64_t oH = H + pad_t + pad_b, oW = W + pad_l + pad_r;
+  const int64_t NC = (x.dim() == 4) ? (x.size(0) * x.size(1)) : x.size(0);
+  std::vector<int64_t> out_sizes = x.sizes().vec();
+  out_sizes[out_sizes.size() - 2] = oH;
+  out_sizes[out_sizes.size() - 1] = oW;
+  at::native::resize_output(out, out_sizes);
+  auto dst = out.is_contiguous() ? out : at::empty(out_sizes, out.options());
+  const int64_t total = NC * oH * oW;
+  if (total > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "replication_pad2d", [&] {
+      ReplicationPad2dKernel<scalar_t><<<BlocksFor(total), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(),
+          NC, H, W, oH, oW, pad_l, pad_t);
+    });
+    CheckCuda(cudaGetLastError(), "replication_pad2d");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor ReplicationPad2dNvidia(const at::Tensor& self, at::IntArrayRef padding) {
+  auto out = at::empty({0}, self.options());
+  return ReplicationPad2dOutNvidia(self, padding, out);
+}
+
+at::Tensor& UpsampleNearest2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out) {
+  TORCH_CHECK(self.dim() == 4 && output_size.size() == 2, "upsample_nearest2d expects 4D tensor");
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  const int64_t oH = output_size[0], oW = output_size[1];
+  at::native::resize_output(out, {N, C, oH, oW});
+  auto dst = out.is_contiguous() ? out : at::empty({N, C, oH, oW}, out.options());
+  const float sh = (scales_h.has_value() && *scales_h > 0.0) ? static_cast<float>(1.0 / *scales_h) : (static_cast<float>(H) / static_cast<float>(oH));
+  const float sw = (scales_w.has_value() && *scales_w > 0.0) ? static_cast<float>(1.0 / *scales_w) : (static_cast<float>(W) / static_cast<float>(oW));
+  const int64_t total = N * C * oH * oW;
+  if (total > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "upsample_nearest2d", [&] {
+      UpsampleNearest2dKernel<scalar_t><<<BlocksFor(total), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(),
+          N * C, H, W, oH, oW, sh, sw);
+    });
+    CheckCuda(cudaGetLastError(), "upsample_nearest2d");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor UpsampleNearest2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
+  auto out = at::empty({0}, self.options());
+  return UpsampleNearest2dOutNvidia(self, output_size, scales_h, scales_w, out);
+}
+
+at::Tensor& UpsampleBilinear2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out) {
+  TORCH_CHECK(self.dim() == 4 && output_size.size() == 2, "upsample_bilinear2d expects 4D tensor");
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  const int64_t oH = output_size[0], oW = output_size[1];
+  at::native::resize_output(out, {N, C, oH, oW});
+  auto dst = out.is_contiguous() ? out : at::empty({N, C, oH, oW}, out.options());
+  const float rh = ComputeScale(H, oH, align_corners, scales_h);
+  const float rw = ComputeScale(W, oW, align_corners, scales_w);
+  const int64_t total = N * C * oH * oW;
+  if (total > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "upsample_bilinear2d", [&] {
+      UpsampleBilinear2dKernel<scalar_t><<<BlocksFor(total), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(),
+          N * C, H, W, oH, oW, rh, rw, align_corners);
+    });
+    CheckCuda(cudaGetLastError(), "upsample_bilinear2d");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor UpsampleBilinear2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
+  auto out = at::empty({0}, self.options());
+  return UpsampleBilinear2dOutNvidia(self, output_size, align_corners, scales_h, scales_w, out);
+}
+
+at::Tensor& UpsampleBicubic2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out) {
+  TORCH_CHECK(self.dim() == 4 && output_size.size() == 2, "upsample_bicubic2d expects 4D tensor");
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  const int64_t oH = output_size[0], oW = output_size[1];
+  at::native::resize_output(out, {N, C, oH, oW});
+  auto dst = out.is_contiguous() ? out : at::empty({N, C, oH, oW}, out.options());
+  const float rh = ComputeScale(H, oH, align_corners, scales_h);
+  const float rw = ComputeScale(W, oW, align_corners, scales_w);
+  const int64_t total = N * C * oH * oW;
+  if (total > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "upsample_bicubic2d", [&] {
+      UpsampleBicubic2dKernel<scalar_t><<<BlocksFor(total), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(),
+          N * C, H, W, oH, oW, rh, rw, align_corners);
+    });
+    CheckCuda(cudaGetLastError(), "upsample_bicubic2d");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor UpsampleBicubic2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
+  auto out = at::empty({0}, self.options());
+  return UpsampleBicubic2dOutNvidia(self, output_size, align_corners, scales_h, scales_w, out);
+}
+
+at::Tensor& UpsampleBilinear2dAaOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out) {
+  TORCH_CHECK(self.dim() == 4 && output_size.size() == 2, "_upsample_bilinear2d_aa expects 4D tensor");
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  const int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3);
+  const int64_t oH = output_size[0], oW = output_size[1];
+  at::native::resize_output(out, {N, C, oH, oW});
+  auto dst = out.is_contiguous() ? out : at::empty({N, C, oH, oW}, out.options());
+  const float sh = ComputeScale(H, oH, align_corners, scales_h);
+  const float sw = ComputeScale(W, oW, align_corners, scales_w);
+  const int64_t total = N * C * oH * oW;
+  if (total > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "_upsample_bilinear2d_aa", [&] {
+      UpsampleBilinear2dAaKernel<scalar_t><<<BlocksFor(total), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(),
+          N * C, H, W, oH, oW, sh, sw, align_corners);
+    });
+    CheckCuda(cudaGetLastError(), "_upsample_bilinear2d_aa");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor UpsampleBilinear2dAaNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
+  auto out = at::empty({0}, self.options());
+  return UpsampleBilinear2dAaOutNvidia(self, output_size, align_corners, scales_h, scales_w, out);
+}
+
+at::Tensor SmoothL1LossNvidia(
+    const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta) {
+  const c10::DeviceGuard guard(self.device());
+  auto [a, b] = at::expand_outplace(self, target);
+  auto ac = (*a).contiguous();
+  auto bc = (*b).to(ac.scalar_type()).contiguous();
+  auto elem = at::empty_like(ac);
+  const int64_t n = ac.numel();
+  if (n > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, ac.scalar_type(), "smooth_l1_loss", [&] {
+      SmoothL1LossElemKernel<scalar_t><<<BlocksFor(n), kThreads, 0, stream>>>(
+          ac.const_data_ptr<scalar_t>(), bc.const_data_ptr<scalar_t>(),
+          elem.mutable_data_ptr<scalar_t>(), n, static_cast<float>(beta));
+    });
+    CheckCuda(cudaGetLastError(), "smooth_l1_loss");
+  }
+  if (reduction == 0) return elem;
+  if (reduction == 1) return elem.mean();
+  return elem.sum();
+}
+
+at::Tensor& SmoothL1LossOutNvidia(
+    const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta, at::Tensor& out) {
+  auto res = SmoothL1LossNvidia(self, target, reduction, beta);
+  at::native::resize_output(out, res.sizes());
+  return out.copy_(res);
+}
+
+at::Tensor& SmoothL1LossBackwardGradInputNvidia(
+    const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& target,
+    int64_t reduction, double beta, at::Tensor& grad_input) {
+  const c10::DeviceGuard guard(self.device());
+  auto [a, b] = at::expand_outplace(self, target);
+  auto ac = (*a).contiguous();
+  auto bc = (*b).to(ac.scalar_type()).contiguous();
+  at::native::resize_output(grad_input, ac.sizes());
+  auto dst = grad_input.is_contiguous() ? grad_input : at::empty_like(ac);
+  const int64_t n = ac.numel();
+  const bool scalar_grad = (reduction != 0) || (grad_output.numel() == 1);
+  auto gc = (scalar_grad ? grad_output.reshape({1}) : grad_output.expand_as(ac)).to(ac.scalar_type()).contiguous();
+  const float norm_scale = (reduction == 1 && n > 0) ? (1.0f / static_cast<float>(n)) : 1.0f;
+  if (n > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, ac.scalar_type(), "smooth_l1_loss_backward", [&] {
+      SmoothL1LossBwdElemKernel<scalar_t><<<BlocksFor(n), kThreads, 0, stream>>>(
+          gc.const_data_ptr<scalar_t>(), ac.const_data_ptr<scalar_t>(), bc.const_data_ptr<scalar_t>(),
+          dst.mutable_data_ptr<scalar_t>(), n, static_cast<float>(beta), norm_scale, scalar_grad);
+    });
+    CheckCuda(cudaGetLastError(), "smooth_l1_loss_backward");
+  }
+  if (!grad_input.is_same(dst)) grad_input.copy_(dst);
+  return grad_input;
+}
+
+at::Tensor SmoothL1LossBackwardNvidia(
+    const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& target,
+    int64_t reduction, double beta) {
+  auto out = at::empty({0}, self.options());
+  return SmoothL1LossBackwardGradInputNvidia(grad_output, self, target, reduction, beta, out);
+}
+
+at::Tensor& SgnOutNvidia(const at::Tensor& self, at::Tensor& out) {
+  const c10::DeviceGuard guard(self.device());
+  auto x = self.contiguous();
+  at::native::resize_output(out, x.sizes());
+  auto dst = out.is_contiguous() ? out : at::empty_like(x);
+  const int64_t n = x.numel();
+  if (n > 0) {
+    auto stream = StreamFor(self.device());
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "sgn", [&] {
+      SgnKernel<scalar_t><<<BlocksFor(n), kThreads, 0, stream>>>(
+          x.const_data_ptr<scalar_t>(), dst.mutable_data_ptr<scalar_t>(), n);
+    });
+    CheckCuda(cudaGetLastError(), "sgn");
+  }
+  if (!out.is_same(dst)) out.copy_(dst);
+  return out;
+}
+
+at::Tensor SgnNvidia(const at::Tensor& self) {
+  auto out = at::empty_like(self);
+  return SgnOutNvidia(self, out);
+}
+
+at::Tensor& IndexAddInplaceNvidia(
+    at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha) {
+  const c10::DeviceGuard guard(self.device());
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (source.numel() == 0) return self;
+  auto idx64 = index.to(at::kLong).reshape({-1}).contiguous();
+  auto src_f = source.to(at::kFloat).contiguous();
+  auto self_f = (self.scalar_type() == at::kFloat && self.is_contiguous()) ? self : self.to(at::kFloat).contiguous();
+  int64_t outer = 1, inner = 1;
+  for (int64_t d = 0; d < dim; ++d) outer *= self_f.size(d);
+  for (int64_t d = dim + 1; d < self_f.dim(); ++d) inner *= self_f.size(d);
+  const int64_t self_dim = self_f.size(dim);
+  const int64_t src_dim = src_f.size(dim);
+  const int64_t total = outer * src_dim * inner;
+  auto stream = StreamFor(self.device());
+  IndexAddFloatKernel<<<BlocksFor(total), kThreads, 0, stream>>>(
+      self_f.mutable_data_ptr<float>(), idx64.const_data_ptr<int64_t>(),
+      src_f.const_data_ptr<float>(), outer, self_dim, src_dim, inner, alpha.to<float>());
+  CheckCuda(cudaGetLastError(), "index_add_");
+  if (!self.is_same(self_f)) self.copy_(self_f.to(self.scalar_type()));
+  return self;
+}
+
+at::Tensor IndexAddNvidia(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha) {
+  auto out = self.clone();
+  return IndexAddInplaceNvidia(out, dim, index, source, alpha);
+}
+
+at::Tensor& IndexAddOutNvidia(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha, at::Tensor& out) {
+  at::native::resize_output(out, self.sizes());
+  out.copy_(self);
+  return IndexAddInplaceNvidia(out, dim, index, source, alpha);
+}
+
+::std::tuple<at::Tensor&, at::Tensor&> LinalgInvExInverseNvidia(
+    const at::Tensor& A, bool check_errors, at::Tensor& inverse, at::Tensor& info) {
+  TORCH_CHECK(A.dim() >= 2 && A.size(-1) == A.size(-2), "linalg_inv_ex expects square matrices");
+  const int64_t N = A.size(-1);
+  TORCH_CHECK(N <= 32, "NVIDIA linalg_inv_ex native kernel currently supports N <= 32, got ", N);
+  const c10::DeviceGuard guard(A.device());
+  auto Ac = A.to(at::kFloat).contiguous();
+  std::vector<int64_t> batch_sizes(Ac.sizes().begin(), Ac.sizes().end() - 2);
+  int64_t batches = 1;
+  for (auto s : batch_sizes) batches *= s;
+  at::native::resize_output(inverse, A.sizes());
+  at::native::resize_output(info, batch_sizes);
+  auto inv_f = (inverse.scalar_type() == at::kFloat && inverse.is_contiguous())
+      ? inverse : at::empty(A.sizes(), Ac.options());
+  auto info_i = (info.scalar_type() == at::kInt && info.is_contiguous())
+      ? info : at::empty(batch_sizes, A.options().dtype(at::kInt));
+  if (batches > 0 && N > 0) {
+    auto stream = StreamFor(A.device());
+    BatchedSmallInvKernel<<<BlocksFor(batches), kThreads, 0, stream>>>(
+        Ac.const_data_ptr<float>(), inv_f.mutable_data_ptr<float>(),
+        info_i.mutable_data_ptr<int32_t>(), batches, static_cast<int>(N));
+    CheckCuda(cudaGetLastError(), "linalg_inv_ex");
+  }
+  if (!inverse.is_same(inv_f)) inverse.copy_(inv_f.to(inverse.scalar_type()));
+  if (!info.is_same(info_i)) info.copy_(info_i.to(info.scalar_type()));
+  return {inverse, info};
+}
+
+::std::tuple<at::Tensor, at::Tensor> LinalgInvExNvidia(const at::Tensor& A, bool check_errors) {
+  std::vector<int64_t> batch_sizes(A.sizes().begin(), A.sizes().end() - 2);
+  auto inverse = at::empty(A.sizes(), A.options());
+  auto info = at::empty(batch_sizes, A.options().dtype(at::kInt));
+  LinalgInvExInverseNvidia(A, check_errors, inverse, info);
+  return {inverse, info};
+}
+
 }  // namespace flagos::nvidia

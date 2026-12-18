@@ -1925,6 +1925,65 @@ at::Tensor DeviceNllLossBackward(
 }
 #endif
 
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+static at::Tensor& DeviceBitwiseAndInplaceTensorNvidia(at::Tensor& self, const at::Tensor& other) {
+  return self.copy_(at::bitwise_and(self, other));
+}
+static at::Tensor& DeviceBitwiseOrInplaceTensorNvidia(at::Tensor& self, const at::Tensor& other) {
+  return self.copy_(at::bitwise_or(self, other));
+}
+static at::Tensor& DeviceBitwiseNotInplaceNvidia(at::Tensor& self) {
+  return self.copy_(::flagos::nvidia::BitwiseNotNvidia(self));
+}
+#endif
+
+static at::Tensor& DeviceReluInplaceNvidia(at::Tensor& self) {
+  return ::flagos::nvidia::ClampMinInplaceNvidia(self, at::Scalar(0));
+}
+
+static at::Tensor& DeviceIndexFillInplaceScalarNvidia(
+    at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value) {
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  auto idx = index.reshape({-1}).to(self.device(), at::kLong);
+  if (idx.numel() == 0) return self;
+  auto src_sizes = self.sizes().vec();
+  src_sizes[dim] = idx.numel();
+  auto src = at::full(src_sizes, value, self.options());
+  return DeviceIndexCopyOut(self, dim, idx, src, self);
+}
+
+static at::Tensor DeviceIndexFillScalarNvidia(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value) {
+  auto out = self.clone();
+  return DeviceIndexFillInplaceScalarNvidia(out, dim, index, value);
+}
+
+static ::std::tuple<at::Tensor, at::Tensor> DeviceNativeDropoutNvidia(
+    const at::Tensor& input, double p, ::std::optional<bool> train) {
+  bool is_train = train.value_or(true);
+  if (!is_train || p == 0.0 || input.numel() == 0) {
+    auto mask = at::ones(input.sizes(), input.options().dtype(at::kBool));
+    return {input.clone(), mask};
+  }
+  if (p == 1.0) {
+    auto mask = at::zeros(input.sizes(), input.options().dtype(at::kBool));
+    return {at::zeros_like(input), mask};
+  }
+  double keep = 1.0 - p;
+  auto mask = at::rand_like(input, input.options().dtype(at::kFloat)).lt(keep);
+  auto out = input.mul(mask.to(input.scalar_type())).mul(1.0 / keep);
+  return {out, mask};
+}
+
+static at::Tensor DeviceNativeDropoutBackwardNvidia(
+    const at::Tensor& grad_output, const at::Tensor& mask, double scale) {
+  return grad_output.mul(mask.to(grad_output.scalar_type())).mul(scale);
+}
+#endif
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("empty.memory_format", WrapperEmptyMemoryFormat);
   m.impl("empty_strided", WrapperEmptyStrided);
@@ -2265,6 +2324,37 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("eye.m", ::flagos::nvidia::EyeMNvidia);
   m.impl("flip", ::flagos::nvidia::FlipNvidia);
   m.impl("scatter_reduce.two", ::flagos::nvidia::ScatterReduceTwoNvidia);
+  // Mix14 RGBD / MoGe / Body Model Bank native CUDA ops
+  m.impl("replication_pad2d", ::flagos::nvidia::ReplicationPad2dNvidia);
+  m.impl("replication_pad2d.out", ::flagos::nvidia::ReplicationPad2dOutNvidia);
+  m.impl("upsample_nearest2d", ::flagos::nvidia::UpsampleNearest2dNvidia);
+  m.impl("upsample_nearest2d.out", ::flagos::nvidia::UpsampleNearest2dOutNvidia);
+  m.impl("upsample_bilinear2d", ::flagos::nvidia::UpsampleBilinear2dNvidia);
+  m.impl("upsample_bilinear2d.out", ::flagos::nvidia::UpsampleBilinear2dOutNvidia);
+  m.impl("upsample_bicubic2d", ::flagos::nvidia::UpsampleBicubic2dNvidia);
+  m.impl("upsample_bicubic2d.out", ::flagos::nvidia::UpsampleBicubic2dOutNvidia);
+  m.impl("_upsample_bilinear2d_aa", ::flagos::nvidia::UpsampleBilinear2dAaNvidia);
+  m.impl("_upsample_bilinear2d_aa.out", ::flagos::nvidia::UpsampleBilinear2dAaOutNvidia);
+  m.impl("smooth_l1_loss", ::flagos::nvidia::SmoothL1LossNvidia);
+  m.impl("smooth_l1_loss.out", ::flagos::nvidia::SmoothL1LossOutNvidia);
+  m.impl("smooth_l1_loss_backward", ::flagos::nvidia::SmoothL1LossBackwardNvidia);
+  m.impl("smooth_l1_loss_backward.grad_input", ::flagos::nvidia::SmoothL1LossBackwardGradInputNvidia);
+  m.impl("sgn", ::flagos::nvidia::SgnNvidia);
+  m.impl("sgn.out", ::flagos::nvidia::SgnOutNvidia);
+  m.impl("index_add", ::flagos::nvidia::IndexAddNvidia);
+  m.impl("index_add_", ::flagos::nvidia::IndexAddInplaceNvidia);
+  m.impl("index_add.out", ::flagos::nvidia::IndexAddOutNvidia);
+  m.impl("linalg_inv_ex", ::flagos::nvidia::LinalgInvExNvidia);
+  m.impl("linalg_inv_ex.inverse", ::flagos::nvidia::LinalgInvExInverseNvidia);
+  m.impl("relu_", DeviceReluInplaceNvidia);
+  m.impl("bitwise_and_.Tensor", DeviceBitwiseAndInplaceTensorNvidia);
+  m.impl("bitwise_or_.Tensor", DeviceBitwiseOrInplaceTensorNvidia);
+  m.impl("bitwise_not_", DeviceBitwiseNotInplaceNvidia);
+  m.impl("index_fill_.int_Scalar", DeviceIndexFillInplaceScalarNvidia);
+  m.impl("index_fill.int_Scalar", DeviceIndexFillScalarNvidia);
+  m.impl("native_dropout", DeviceNativeDropoutNvidia);
+  m.impl("native_dropout_backward", DeviceNativeDropoutBackwardNvidia);
+
 #endif
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)

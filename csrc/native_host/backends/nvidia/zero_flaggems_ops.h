@@ -216,4 +216,57 @@ at::Tensor ScatterReduceTwoNvidia(
     const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src,
     c10::string_view reduce, bool include_self);
 
+
+// ---- Mix14 RGBD / MoGe / Body Model Bank Native CUDA Ops ----
+at::Tensor ReplicationPad2dNvidia(const at::Tensor& self, at::IntArrayRef padding);
+at::Tensor& ReplicationPad2dOutNvidia(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out);
+at::Tensor UpsampleNearest2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w);
+at::Tensor& UpsampleNearest2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out);
+at::Tensor UpsampleBilinear2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w);
+at::Tensor& UpsampleBilinear2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out);
+at::Tensor UpsampleBicubic2dNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w);
+at::Tensor& UpsampleBicubic2dOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out);
+at::Tensor UpsampleBilinear2dAaNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w);
+at::Tensor& UpsampleBilinear2dAaOutNvidia(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    ::std::optional<double> scales_h, ::std::optional<double> scales_w, at::Tensor& out);
+at::Tensor SmoothL1LossNvidia(
+    const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta);
+at::Tensor& SmoothL1LossOutNvidia(
+    const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta, at::Tensor& out);
+at::Tensor SmoothL1LossBackwardNvidia(
+    const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& target,
+    int64_t reduction, double beta);
+at::Tensor& SmoothL1LossBackwardGradInputNvidia(
+    const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& target,
+    int64_t reduction, double beta, at::Tensor& grad_input);
+at::Tensor SgnNvidia(const at::Tensor& self);
+at::Tensor& SgnOutNvidia(const at::Tensor& self, at::Tensor& out);
+at::Tensor& IndexAddInplaceNvidia(
+    at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha);
+at::Tensor IndexAddNvidia(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha);
+at::Tensor& IndexAddOutNvidia(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+    const at::Scalar& alpha, at::Tensor& out);
+::std::tuple<at::Tensor, at::Tensor> LinalgInvExNvidia(const at::Tensor& A, bool check_errors);
+::std::tuple<at::Tensor&, at::Tensor&> LinalgInvExInverseNvidia(
+    const at::Tensor& A, bool check_errors, at::Tensor& inverse, at::Tensor& info);
+
 }  // namespace flagos::nvidia

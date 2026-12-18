@@ -482,6 +482,127 @@ at::Tensor TryConvolution(
     return y2.reshape(out_shape);
   }
 
+
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+  if (transposed && input.device().is_privateuseone() &&
+      input.device() == weight.device() &&
+      input.scalar_type() == weight.scalar_type() &&
+      (input.dim() == 4 || input.dim() == 5) &&
+      input.dim() == weight.dim() &&
+      (input.scalar_type() == at::kFloat || input.scalar_type() == at::kHalf ||
+       input.scalar_type() == at::kBFloat16)) {
+    const c10::OptionalDeviceGuard guard(input.device());
+    const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+    auto& state = GetConvState(input.device().index(), stream);
+    if (state.handle) {
+      auto x = input.contiguous();
+      auto w = weight.contiguous();
+      const int nb_dims = static_cast<int>(x.dim());
+      const int sp = nb_dims - 2;
+      std::array<int, 5> x_dims{1, 1, 1, 1, 1}, w_dims{1, 1, 1, 1, 1}, y_dims{1, 1, 1, 1, 1};
+      std::array<int, 3> padA{0, 0, 0}, strideA{1, 1, 1}, dilationA{1, 1, 1};
+      x_dims[0] = static_cast<int>(x.size(0));
+      x_dims[1] = static_cast<int>(x.size(1));
+      w_dims[0] = static_cast<int>(w.size(0));  // C_in
+      w_dims[1] = static_cast<int>(w.size(1));  // C_out / groups
+      y_dims[0] = x_dims[0];
+      y_dims[1] = static_cast<int>(w.size(1) * groups);
+      std::vector<int64_t> out_sizes(nb_dims);
+      out_sizes[0] = y_dims[0];
+      out_sizes[1] = y_dims[1];
+      for (int i = 0; i < sp; ++i) {
+        const int in_d = static_cast<int>(x.size(2 + i));
+        const int k_d = static_cast<int>(w.size(2 + i));
+        const int s_d = static_cast<int>(stride[i]);
+        const int p_d = static_cast<int>(padding[i]);
+        const int d_d = static_cast<int>(dilation[i]);
+        const int op_d = (i < static_cast<int>(output_padding.size())) ? static_cast<int>(output_padding[i]) : 0;
+        x_dims[2 + i] = in_d;
+        w_dims[2 + i] = k_d;
+        strideA[i] = s_d;
+        padA[i] = p_d;
+        dilationA[i] = d_d;
+        const int out_d = (in_d - 1) * s_d - 2 * p_d + d_d * (k_d - 1) + op_d + 1;
+        y_dims[2 + i] = out_d;
+        out_sizes[2 + i] = out_d;
+      }
+      auto y = at::empty(out_sizes, x.options());
+      const auto dt = ToCudnnDtype(x.scalar_type());
+      const bool deterministic = at::globalContext().deterministicAlgorithms() ||
+                                 at::globalContext().deterministicCuDNN();
+      const bool allow_tf32 = at::globalContext().allowTF32CuDNN();
+      TensorDescGuard x_desc, y_desc;
+      FilterDescGuard w_desc;
+      ConvDescGuard conv_desc;
+      SetContiguousTensorDesc(x_desc.desc, dt, nb_dims, x_dims);
+      SetContiguousTensorDesc(y_desc.desc, dt, nb_dims, y_dims);
+      TORCH_CHECK(cudnnSetFilterNdDescriptor(w_desc.desc, dt, CUDNN_TENSOR_NCHW, nb_dims, w_dims.data()) == CUDNN_STATUS_SUCCESS,
+                  "cudnnSetFilterNdDescriptor (transposed) failed");
+      TORCH_CHECK(cudnnSetConvolutionNdDescriptor(
+                      conv_desc.desc, sp, padA.data(), strideA.data(), dilationA.data(),
+                      CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT) == CUDNN_STATUS_SUCCESS,
+                  "cudnnSetConvolutionNdDescriptor (transposed) failed");
+      TORCH_CHECK(cudnnSetConvolutionGroupCount(conv_desc.desc, static_cast<int>(groups)) == CUDNN_STATUS_SUCCESS,
+                  "cudnnSetConvolutionGroupCount (transposed) failed");
+      const cudnnMathType_t math_type = (x.scalar_type() == at::kFloat && !allow_tf32)
+          ? CUDNN_FMA_MATH : CUDNN_TENSOR_OP_MATH;
+      cudnnSetConvolutionMathType(conv_desc.desc, math_type);
+
+      // ConvTranspose forward == cuDNN BackwardData (w_desc, x_desc -> y_desc)
+      ConvKey key{3, static_cast<int>(x.scalar_type()), deterministic ? 1 : 0, allow_tf32 ? 1 : 0,
+                  static_cast<int>(groups), nb_dims, y_dims, w_dims, padA, strideA, dilationA};
+      cudnnConvolutionBwdDataAlgo_t algo = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
+      auto it = state.algo_cache.find(key);
+      if (it != state.algo_cache.end()) {
+        algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(it->second);
+      } else {
+        int returned = 0;
+        cudnnConvolutionBwdDataAlgoPerf_t perfs[8];
+        auto st = cudnnGetConvolutionBackwardDataAlgorithm_v7(
+            state.handle, w_desc.desc, x_desc.desc, conv_desc.desc, y_desc.desc, 8, &returned, perfs);
+        bool found = false;
+        if (st == CUDNN_STATUS_SUCCESS) {
+          for (int i = 0; i < returned; ++i) {
+            if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+                (!deterministic || perfs[i].determinism == CUDNN_DETERMINISTIC)) {
+              algo = perfs[i].algo;
+              found = true;
+              break;
+            }
+          }
+        }
+        if (!found) return {};
+        if (state.algo_cache.size() >= 256) state.algo_cache.clear();
+        state.algo_cache[key] = static_cast<int>(algo);
+      }
+      size_t ws_bytes = 0;
+      TORCH_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
+                      state.handle, w_desc.desc, x_desc.desc, conv_desc.desc, y_desc.desc, algo, &ws_bytes) == CUDNN_STATUS_SUCCESS,
+                  "cudnnGetConvolutionBackwardDataWorkspaceSize (transposed) failed");
+      at::Tensor ws;
+      if (ws_bytes > 0) ws = at::empty({static_cast<int64_t>(ws_bytes)}, x.options().dtype(at::kByte));
+      const float alpha = 1.0f, beta = 0.0f;
+      auto st = cudnnConvolutionBackwardData(
+          state.handle, &alpha, w_desc.desc, w.const_data_ptr(),
+          x_desc.desc, x.const_data_ptr(), conv_desc.desc, algo,
+          ws_bytes ? ws.mutable_data_ptr() : nullptr, ws_bytes,
+          &beta, y_desc.desc, y.mutable_data_ptr());
+      if (st != CUDNN_STATUS_SUCCESS) return {};
+      if (bias && bias->defined()) {
+        auto b = bias->contiguous();
+        TensorDescGuard b_desc;
+        std::array<int, 5> b_dims{1, y_dims[1], 1, 1, 1};
+        SetContiguousTensorDesc(b_desc.desc, dt, nb_dims, b_dims);
+        const float one = 1.0f;
+        TORCH_CHECK(cudnnAddTensor(state.handle, &one, b_desc.desc, b.const_data_ptr(),
+                                   &one, y_desc.desc, y.mutable_data_ptr()) == CUDNN_STATUS_SUCCESS,
+                    "cudnnAddTensor (transposed) failed");
+      }
+      return y;
+    }
+  }
+#endif
+
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
   if (!CheckCudnnConvSupport(input, weight, transposed)) return {};
   const c10::OptionalDeviceGuard guard(input.device());
