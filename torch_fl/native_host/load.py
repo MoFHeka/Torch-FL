@@ -206,9 +206,13 @@ def kernel_launcher(source, metadata):
         tuner = _inductor_autotuner.get()
         # Allow external Triton kernels from fla and other admitted third-party modules
         _fn_module = getattr(source.fn, "__module__", "") or ""
-        _allowed_external = any(_fn_module.startswith(p) for p in ("fla.", "fla ", "flash_linear_attention"))
-        if not _allowed_external and (tuner is None or tuner.custom_kernel or source.fn is not tuner.fn):
-                raise RuntimeError(f"kernel has no admitted FlagGems source: {source.fn}")
+        _allowed_external = any(
+            _fn_module.startswith(p) for p in ("fla.", "fla ", "flash_linear_attention")
+        )
+        if not _allowed_external and (
+            tuner is None or tuner.custom_kernel or source.fn is not tuner.fn
+        ):
+            raise RuntimeError(f"kernel has no admitted FlagGems source: {source.fn}")
     else:
         if (
             hashlib.sha256(source.fn.src.encode()).hexdigest()

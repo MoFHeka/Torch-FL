@@ -703,8 +703,6 @@ if _native_result is not None:
     }
 
 
-
-
 def _safe_in_flag_gems(fn):
     try:
         src = inspect.getsourcefile(fn)
@@ -738,8 +736,7 @@ def collect_modules(functions):
         {
             fn.__module__.split(".")[0] + ".utils"
             for fn in functions
-            if not fn.__module__.startswith("flag_gems")
-            and _safe_in_flag_gems(fn)
+            if not fn.__module__.startswith("flag_gems") and _safe_in_flag_gems(fn)
         }
     )
     while pending:
@@ -759,7 +756,8 @@ def collect_modules(functions):
                 prefixes
             ):
                 pending.append(importlib.import_module(owner))
-        _gsf = inspect.getsourcefile(module); trees = [ast.parse(Path(_gsf).read_text())] if _gsf else []
+        _gsf = inspect.getsourcefile(module)
+        trees = [ast.parse(Path(_gsf).read_text())] if _gsf else []
         if all(
             hasattr(module, name)
             for name in (

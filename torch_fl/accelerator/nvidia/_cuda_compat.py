@@ -828,12 +828,14 @@ def patch_torch_cuda_for_flagos():
     if _flagos is not None:
         if use_flagos_generator:
             if native_get_rng_state is not None:
+
                 def _cuda_get_rng_state(device="cuda"):
                     return native_get_rng_state(_device_index(device))
 
                 torch.cuda.get_rng_state = _cuda_get_rng_state
 
             if native_set_rng_state is not None:
+
                 def _cuda_set_rng_state(new_state, device="cuda"):
                     native_set_rng_state(new_state, _device_index(device))
 
@@ -857,6 +859,7 @@ def patch_torch_cuda_for_flagos():
             _flagos.manual_seed = _flagos_manual_seed
             _flagos.manual_seed_all = _flagos_manual_seed_all
         else:
+
             def _flagos_manual_seed(seed):
                 native_manual_seed(seed)
                 _manual_seed(seed)
