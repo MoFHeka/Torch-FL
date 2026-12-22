@@ -665,6 +665,9 @@ if(_flagos_is_cuda)
     find_path(FLAGOS_NVIDIA_CUTLASS_INCLUDE_DIR cutlass/cutlass.h
       HINTS ENV CUTLASS_INCLUDE_DIR ENV CUTLASS_PATH PATH_SUFFIXES include)
     add_subdirectory(native_host/backends/nvidia/bf16x6)
+    if(TARGET flagos_bf16x6_sm90)
+      list(APPEND _torch_fl_link_libs CUDA::cuda_driver)
+    endif()
     find_path(FLAGOS_NVIDIA_CURAND_INCLUDE_DIR curand_kernel.h
       HINTS ENV CURAND_INCLUDE_DIR ${CUDAToolkit_INCLUDE_DIRS} PATH_SUFFIXES include)
     if(FLAGOS_NVIDIA_CUTLASS_INCLUDE_DIR AND FLAGOS_NVIDIA_CURAND_INCLUDE_DIR)
