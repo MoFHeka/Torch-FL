@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "sdpa_fp32.h"
+#include "sdpa_bf16x6.cuh"
+#include "bf16x6/dispatch.h"
 
 #include <ATen/Context.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
+#include <ATen/ops/zeros_like.h>
 #include <c10/core/DeviceGuard.h>
 #include <cuda_runtime.h>
 #include <flagos.h>
@@ -1693,33 +1696,84 @@ bool UseFdmTf32FastPath() {
   return env != nullptr && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
 }
 
-}  // namespace
+void CheckFdmTensor(const at::Tensor& tensor, const at::Tensor& query, at::IntArrayRef shape) {
+  TORCH_CHECK(tensor.device() == query.device() && tensor.scalar_type() == at::kFloat &&
+                  tensor.layout() == at::kStrided,
+              "D64 attention requires dense FP32 inputs on one device");
+  TORCH_CHECK(tensor.sizes() == shape, "D64 attention expected ", shape, ", got ", tensor.sizes());
+  TORCH_CHECK(!tensor.is_contiguous() || reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % alignof(float4) == 0,
+              "D64 attention requires 16-byte aligned contiguous inputs");
+}
 
-std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
+template <bool UseBf16x6>
+void CheckFdmInputs(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, double scale,
+                    const char* op) {
+  TORCH_CHECK(q.device().type() == c10::DeviceType::PrivateUse1, op, ": expected FlagOS tensors");
+  TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, op, ": expected 4D [B, H, S, 64]");
+  TORCH_CHECK(q.scalar_type() == at::kFloat && k.scalar_type() == at::kFloat &&
+                  v.scalar_type() == at::kFloat, op, ": expected float32 (FP32)");
+  TORCH_CHECK(q.size(3) == bf16x6::kHead && k.size(3) == bf16x6::kHead &&
+                  v.size(3) == bf16x6::kHead, op, ": D must be 64");
+  TORCH_CHECK((!UseBf16x6 && q.numel() == 0) || (q.numel() > 0 && k.size(2) > 0 &&
+                  q.size(0) * q.size(1) <= 65535),
+              op, ": requires positive lengths and at most 65535 batch-head pairs");
+  TORCH_CHECK(std::isfinite(static_cast<float>(scale)), op, ": expected a finite FP32 scale");
+  if constexpr (UseBf16x6) {
+    constexpr auto limit = std::numeric_limits<int>::max() - bf16x6::kRows + 1;
+    TORCH_CHECK(q.size(2) <= limit && k.size(2) <= limit, op, ": sequence exceeds tile indexing limits");
+  }
+  CheckFdmTensor(q, q, q.sizes());
+  CheckFdmTensor(k, q, {q.size(0), q.size(1), k.size(2), bf16x6::kHead});
+  CheckFdmTensor(v, q, k.sizes());
+}
+
+template <bool UseBf16x6>
+std::tuple<at::Tensor, at::Tensor> FlashAttentionFwd(
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& value,
-    double scale) {
-  TORCH_CHECK(query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
-              "FlashAttnTf32D64Fwd: expected 4D [B, H, S, 64]");
-  TORCH_CHECK(query.scalar_type() == at::kFloat && key.scalar_type() == at::kFloat &&
-              value.scalar_type() == at::kFloat, "FlashAttnTf32D64Fwd: expected float32");
-  TORCH_CHECK(query.size(3) == 64 && key.size(3) == 64 && value.size(3) == 64,
-              "FlashAttnTf32D64Fwd: D must be 64");
+    double scale, bool save_stats = false) {
+  CheckFdmInputs<UseBf16x6>(query, key, value, scale, UseBf16x6 ? "FlashAttnBf16x6D64Fwd" : "FlashAttnTf32D64Fwd");
   const int64_t B = query.size(0);
   const int64_t H = query.size(1);
   const int64_t Sq = query.size(2);
   const int64_t Sk = key.size(2);
+  const c10::OptionalDeviceGuard guard(query.device());
+  const int device = query.device().index();
+  bool use_sm90 = false;
+  if constexpr (UseBf16x6) {
+    use_sm90 = bf16x6::UseSm90(query, Sk);
+    TORCH_CHECK(use_sm90 || !save_stats,
+                "Paired row statistics require SM90a and complete self-attention tiles");
+  }
   auto q = query.contiguous();
   auto k = key.contiguous();
   auto v = value.contiguous();
   auto out = at::empty({B, H, Sq, 64}, q.options());
-  auto lse = at::empty({B, H, Sq}, q.options());
+  auto lse = save_stats ? at::empty({2, B, H, Sq}, q.options()) : at::empty({B, H, Sq}, q.options());
   if (out.numel() == 0) return {out, lse};
-  const c10::OptionalDeviceGuard guard(q.device());
-  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(q.device().index()));
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device));
   const dim3 grid(static_cast<unsigned int>((Sq + 63) / 64), static_cast<unsigned int>(B * H));
-  if (UseFdmTf32FastPath()) {
+  if constexpr (UseBf16x6) {
+#ifdef FLAGOS_HAVE_BF16X6_SM90
+    if (use_sm90) {
+      bf16x6::ForwardSm90(q, k, v, out, lse, scale, stream);
+      return {out, lse};
+    }
+#endif
+#ifdef FLAGOS_HAVE_BF16X6_HMMA_SM90
+    if (bf16x6::IsSm90Device(device)) {
+      bf16x6::LaunchHopperForward(grid, stream, q.const_data_ptr<float>(), k.const_data_ptr<float>(),
+                                  v.const_data_ptr<float>(), out.mutable_data_ptr<float>(),
+                                  lse.mutable_data_ptr<float>(), Sq, Sk, scale);
+    } else
+#endif
+    {
+      bf16x6::Attention<bf16x6::Pass::Forward><<<grid, bf16x6::CooperativePipeline::kBlockThreads, 0, stream>>>(
+          q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(), nullptr,
+          out.mutable_data_ptr<float>(), nullptr, lse.mutable_data_ptr<float>(), nullptr, Sq, Sk, scale);
+    }
+  } else if (UseFdmTf32FastPath()) {
     FlashAttnTf32FwdD64Kernel<false, false><<<grid, 128, 0, stream>>>(
         q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
         nullptr, out.mutable_data_ptr<float>(), lse.mutable_data_ptr<float>(),
@@ -1735,37 +1789,66 @@ std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
         Sq, Sk, static_cast<float>(scale));
   }
   auto err = cudaGetLastError();
-  TORCH_CHECK(err == cudaSuccess, "FlashAttnTf32D64Fwd failed: ", cudaGetErrorString(err));
+  TORCH_CHECK(err == cudaSuccess,
+              UseBf16x6 ? "FlashAttnBf16x6D64Fwd failed: " : "FlashAttnTf32D64Fwd failed: ",
+              cudaGetErrorString(err));
   return {out, lse};
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
+template <bool UseBf16x6>
+std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttentionBwd(
     const at::Tensor& grad_output,
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& value,
     const at::Tensor& output,
     const at::Tensor& lse,
-    double scale) {
+    double scale, std::optional<bool> deterministic = std::nullopt,
+    std::optional<int64_t> head_batch = std::nullopt) {
+  CheckFdmInputs<UseBf16x6>(query, key, value, scale, UseBf16x6 ? "FlashAttnBf16x6D64Bwd" : "FlashAttnTf32D64Bwd");
+  CheckFdmTensor(grad_output, query, query.sizes());
+  CheckFdmTensor(output, query, query.sizes());
+  if (UseBf16x6 && lse.dim() == 4)
+    CheckFdmTensor(lse, query, {2, query.size(0), query.size(1), query.size(2)});
+  else
+    CheckFdmTensor(lse, query, query.sizes().slice(0, 3));
+  bf16x6::BackwardPlan plan{};
+  const int64_t B = query.size(0);
+  const int64_t H = query.size(1);
+  const int64_t Sq = query.size(2);
+  const int64_t Sk = key.size(2);
+  const c10::OptionalDeviceGuard guard(query.device());
+  const int device = query.device().index();
+  bool use_sm90 = false;
+  if constexpr (UseBf16x6) {
+    use_sm90 = bf16x6::UseSm90(query, Sk);
+    TORCH_CHECK(use_sm90 || (lse.dim() == 3 && !deterministic.has_value() && !head_batch.has_value()),
+                "Paired statistics and fused backward require SM90a and complete self-attention tiles");
+    if (use_sm90) plan = bf16x6::PlanBackward(query, deterministic, head_batch);
+  }
+  if (query.numel() == 0)
+    return {at::empty_like(query), at::zeros_like(key), at::zeros_like(value)};
   auto dO = grad_output.contiguous();
   auto q = query.contiguous();
   auto k = key.contiguous();
   auto v = value.contiguous();
   auto o = output.contiguous();
   auto lse_c = lse.contiguous();
-  const int64_t B = q.size(0);
-  const int64_t H = q.size(1);
-  const int64_t Sq = q.size(2);
-  const int64_t Sk = k.size(2);
   auto dq = at::empty_like(q);
   auto dk = at::empty_like(k);
   auto dv = at::empty_like(v);
-  if (q.numel() == 0) return {dq, dk, dv};
 
-  const c10::OptionalDeviceGuard guard(q.device());
-  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(q.device().index()));
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device));
 
   auto delta = at::empty({B, H, Sq}, q.options());
+  if constexpr (UseBf16x6) {
+#ifdef FLAGOS_HAVE_BF16X6_SM90
+    if (use_sm90) {
+      bf16x6::BackwardSm90(q, k, v, o, lse_c, dO, dq, dk, dv, delta, scale, plan, stream);
+      return {dq, dk, dv};
+    }
+#endif
+  }
   const int64_t total_rows = B * H * Sq;
   FlashAttnTf32BwdPreprocessKernel<<<static_cast<unsigned int>((total_rows + 3) / 4), 128, 0, stream>>>(
       dO.const_data_ptr<float>(), o.const_data_ptr<float>(),
@@ -1774,7 +1857,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
   const dim3 grid_q(static_cast<unsigned int>((Sq + 63) / 64), static_cast<unsigned int>(B * H));
   const dim3 grid_kv(static_cast<unsigned int>((Sk + 63) / 64), static_cast<unsigned int>(B * H));
 
-  if (UseFdmTf32FastPath()) {
+  if constexpr (UseBf16x6) {
+    bf16x6::Attention<bf16x6::Pass::QueryGradient><<<grid_q, bf16x6::kGroupThreads, 0, stream>>>(
+        q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        dO.const_data_ptr<float>(), dq.mutable_data_ptr<float>(), nullptr,
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(), Sq, Sk, scale);
+    bf16x6::Attention<bf16x6::Pass::KeyValueGradient><<<grid_kv, bf16x6::kGroupThreads, 0, stream>>>(
+        q.const_data_ptr<float>(), k.const_data_ptr<float>(), v.const_data_ptr<float>(),
+        dO.const_data_ptr<float>(), dk.mutable_data_ptr<float>(), dv.mutable_data_ptr<float>(),
+        lse_c.const_data_ptr<float>(), delta.const_data_ptr<float>(), Sq, Sk, scale);
+  } else if (UseFdmTf32FastPath()) {
     FlashAttnTf32BwdDqD64Kernel<<<grid_q, 128, 0, stream>>>(
         dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
         k.const_data_ptr<float>(), v.const_data_ptr<float>(),
@@ -1790,18 +1882,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
   } else {
     constexpr size_t kDqSmemBytes = (2 * 64 * 68 + 2 * 32 * 68 + 64 * 36) * sizeof(float);
     constexpr size_t kDkDvSmemBytes = (2 * 64 * 68 + 2 * 32 * 68 + 64 * 36 + 64) * sizeof(float);
-    static bool smem_inited = false;
-    if (!smem_inited) {
-      cudaFuncSetAttribute(
-          FlashAttnFp32BwdDqD64Kernel,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(kDqSmemBytes));
-      cudaFuncSetAttribute(
-          FlashAttnFp32BwdDkDvD64Kernel,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(kDkDvSmemBytes));
-      smem_inited = true;
-    }
+    auto status = ConfigureSharedMemory<FlashAttnFp32BwdDqD64Kernel, kDqSmemBytes>(device);
+    TORCH_CHECK(status == cudaSuccess, "FP32 dQ shared memory: ", cudaGetErrorString(status));
+    status = ConfigureSharedMemory<FlashAttnFp32BwdDkDvD64Kernel, kDkDvSmemBytes>(device);
+    TORCH_CHECK(status == cudaSuccess, "FP32 dK/dV shared memory: ", cudaGetErrorString(status));
     FlashAttnFp32BwdDqD64Kernel<<<grid_q, 128, kDqSmemBytes, stream>>>(
         dO.const_data_ptr<float>(), q.const_data_ptr<float>(),
         k.const_data_ptr<float>(), v.const_data_ptr<float>(),
@@ -1817,8 +1901,50 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
   }
 
   auto err = cudaGetLastError();
-  TORCH_CHECK(err == cudaSuccess, "FlashAttnTf32D64Bwd failed: ", cudaGetErrorString(err));
+  TORCH_CHECK(err == cudaSuccess,
+              UseBf16x6 ? "FlashAttnBf16x6D64Bwd failed: " : "FlashAttnTf32D64Bwd failed: ",
+              cudaGetErrorString(err));
   return {dq, dk, dv};
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor> FlashAttnTf32D64Fwd(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    double scale) {
+  return FlashAttentionFwd<false>(query, key, value, scale);
+}
+
+std::tuple<at::Tensor, at::Tensor> FlashAttnBf16x6D64Fwd(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    double scale, bool save_stats) {
+  return FlashAttentionFwd<true>(query, key, value, scale, save_stats);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
+    const at::Tensor& grad_output,
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& output,
+    const at::Tensor& lse,
+    double scale) {
+  return FlashAttentionBwd<false>(grad_output, query, key, value, output, lse, scale);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnBf16x6D64Bwd(
+    const at::Tensor& grad_output,
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& output,
+    const at::Tensor& lse,
+    double scale, std::optional<bool> deterministic, std::optional<int64_t> head_batch) {
+  return FlashAttentionBwd<true>(grad_output, query, key, value, output, lse, scale, deterministic, head_batch);
 }
 
 }  // namespace flagos::nvidia

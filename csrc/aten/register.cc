@@ -2444,6 +2444,8 @@ TORCH_LIBRARY_FRAGMENT(flagos, m) {
   m.def("causal_conv1d_bwd(Tensor dout, Tensor x, Tensor weight, Tensor? bias, Tensor? seq_idx, bool silu_activation) -> (Tensor, Tensor, Tensor)");
   m.def("flash_attn_tf32_d64_fwd(Tensor query, Tensor key, Tensor value, float scale) -> (Tensor, Tensor)");
   m.def("flash_attn_tf32_d64_bwd(Tensor grad_output, Tensor query, Tensor key, Tensor value, Tensor output, Tensor lse, float scale) -> (Tensor, Tensor, Tensor)");
+  m.def("flash_attn_bf16x6_d64_fwd(Tensor query, Tensor key, Tensor value, float scale, *, bool save_stats=False) -> (Tensor, Tensor)");
+  m.def("flash_attn_bf16x6_d64_bwd(Tensor grad_output, Tensor query, Tensor key, Tensor value, Tensor output, Tensor lse, float scale, *, bool? deterministic=None, int? head_batch=None) -> (Tensor, Tensor, Tensor)");
   m.def("fused_adamw_step(Tensor[] params, Tensor[] grads, Tensor[] exp_avgs, Tensor[] exp_avg_sqs, int step, float lr, float beta1, float beta2, float weight_decay, float eps) -> ()");
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
   m.def("cudnn_flash_attn_padded_fwd(Tensor query, Tensor key, Tensor value, Tensor? seq_len, Tensor? left_pad, bool causal, float scale) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
@@ -2464,6 +2466,8 @@ TORCH_LIBRARY_IMPL(flagos, PrivateUse1, m) {
   m.impl("causal_conv1d_bwd", &::flagos::nvidia::CausalConv1dBwd);
   m.impl("flash_attn_tf32_d64_fwd", &::flagos::nvidia::FlashAttnTf32D64Fwd);
   m.impl("flash_attn_tf32_d64_bwd", &::flagos::nvidia::FlashAttnTf32D64Bwd);
+  m.impl("flash_attn_bf16x6_d64_fwd", &::flagos::nvidia::FlashAttnBf16x6D64Fwd);
+  m.impl("flash_attn_bf16x6_d64_bwd", &::flagos::nvidia::FlashAttnBf16x6D64Bwd);
   m.impl("fused_adamw_step", &::flagos::nvidia::FusedAdamWStep);
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
   m.impl("cudnn_flash_attn_padded_fwd", &::flagos::nvidia::CuDnnFlashAttnPaddedFwd);

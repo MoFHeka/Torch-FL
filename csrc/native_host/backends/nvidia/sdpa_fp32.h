@@ -37,4 +37,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnTf32D64Bwd(
     const at::Tensor& lse,
     double scale);
 
+std::tuple<at::Tensor, at::Tensor> FlashAttnBf16x6D64Fwd(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    double scale,
+    bool save_stats);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttnBf16x6D64Bwd(
+    const at::Tensor& grad_output,
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& output,
+    const at::Tensor& lse,
+    double scale,
+    std::optional<bool> deterministic,
+    std::optional<int64_t> head_batch);
+
 }  // namespace flagos::nvidia
