@@ -147,6 +147,62 @@ def test_fdm_bf16x6_saved_state():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "sq,sk,paired", [(65, 167, False), (128, 128, False), (384, 384, True)]
+)
+def test_fdm_bf16x6_triton_interop(sq, sk, paired):
+    if not hasattr(torch.ops.flagos, "flash_attn_bf16x6_d64_fwd"):
+        return
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        return
+    from torch_fl.accelerator.nvidia import bf16x6
+
+    assert torch_fl.flagos.is_available()
+    implementation = bf16x6.triton
+    rng = torch.Generator().manual_seed(7)
+    q, k, v, grad = [
+        torch.randn(1, n, 3, 64, generator=rng).to("flagos").transpose(1, 2)
+        for n in (sq, sk, sk, sq)
+    ]
+    forward = torch.ops.flagos.flash_attn_bf16x6_d64_fwd
+    backward = torch.ops.flagos.flash_attn_bf16x6_d64_bwd
+    scale = 0.0625
+    try:
+        output, state = forward(q, k, v, scale, save_stats=paired)
+    except RuntimeError as err:
+        assert paired and "Paired row statistics require SM90a" in str(err)
+        return
+    actual, stats = implementation.forward(q, k, v, scale, save_stats=paired)
+
+    def lse(saved):
+        assert saved.device == q.device and saved.dtype == q.dtype
+        if not paired:
+            return saved.cpu()
+        maximum, inverse = saved.cpu().unbind()
+        return maximum - inverse.log()
+
+    torch.testing.assert_close(lse(stats), lse(state), atol=1e-5, rtol=1e-5)
+    from torch_fl.accelerator.nvidia.bf16x6.triton_backend import VERSION
+
+    fused = sq == sk and sq % 128 == 0
+    for mode in (None, True, False) if fused else (None,):
+        options = dict(deterministic=mode, head_batch=2 if mode else None)
+        try:
+            reference = backward(grad, q, k, v, actual, stats, scale, **options)
+        except RuntimeError as err:
+            assert mode is not None and "require SM90a" in str(err)
+            continue
+        if mode is False and VERSION == (3, 2):
+            with pytest.raises(ValueError, match="requires 3.5"):
+                implementation.backward(grad, q, k, v, output, state, scale, **options)
+            continue
+        grads = implementation.backward(grad, q, k, v, output, state, scale, **options)
+        for a, b in zip((actual, *grads), (output, *reference), strict=True):
+            assert a.device == b.device == q.device
+            torch.testing.assert_close(a.cpu(), b.cpu(), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("allow_tf32", ["0", "1"])
 def test_fdm_fp32_validates_before_launch(monkeypatch, allow_tf32):
     if not hasattr(torch.ops.flagos, "flash_attn_tf32_d64_fwd"):

@@ -58,6 +58,12 @@ def audit():
     return _hosts.audit()
 
 
+def admit_bf16x6():
+    """Admit wheel-owned NVIDIA BF16x6 Triton kernels when native hosts are active."""
+    if _hosts is not None:
+        _hosts.admit_bf16x6()
+
+
 def collect_device_build_outputs():
     """Record generated pointwise sources for an isolated device build."""
     if _hosts is None:

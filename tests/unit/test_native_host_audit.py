@@ -221,6 +221,34 @@ def test_admits_only_recorded_indexed_reduction_kernels(tmp_path, monkeypatch):
         hosts._admit_compat_reductions(tmp_path)
 
 
+def test_bf16x6_sources_are_wheel_owned(tmp_path, monkeypatch):
+    package = ModuleType("torch_fl")
+    package.__file__ = str(tmp_path / "__init__.py")
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setattr(loader, "_admitted_kernels", {})
+    root = tmp_path / "accelerator/nvidia/bf16x6"
+    root.mkdir(parents=True)
+    for name in ("engine", "policy", "bf16_schedule", "triton_backend"):
+        (root / f"{name}.py").touch()
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.manifest = {"bf16x6_sha256": loader.bf16x6_source_hashes(tmp_path)}
+    calls = []
+    monkeypatch.setattr(hosts, "_admit_source", lambda *args: calls.append(args))
+    hosts.admit_bf16x6()
+    assert {kernel for *_, names in calls for kernel in names} == {
+        "_pack_input",
+        "_fold_dq_partials",
+        "_attention_pass",
+    }
+    for module, source, digest, _ in calls:
+        assert source == root / (module.split(".")[-1] + ".py")
+        assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
+    (root / "bf16_schedule.py").write_text("HEAD = 32")
+    with pytest.raises(RuntimeError, match="changed"):
+        hosts.admit_bf16x6()
+    assert len(calls) == 2
+
+
 def _mock_flaggems_runtime(monkeypatch, kernel_interface):
     monkeypatch.setitem(
         sys.modules, "triton", SimpleNamespace(KernelInterface=kernel_interface)

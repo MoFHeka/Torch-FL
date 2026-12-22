@@ -911,6 +911,10 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
+    if vendor == "nvidia":
+        from torch_fl.native_host.load import bf16x6_source_hashes
+
+        manifest["bf16x6_sha256"] = bf16x6_source_hashes(source_root / "torch_fl")
     if vendor == "ascend":
         from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
 

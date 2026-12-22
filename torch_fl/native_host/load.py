@@ -21,6 +21,21 @@ import types
 COMPAT_REDUCTIONS_SOURCE = Path("compat/flaggems/reductions.py")
 _COMPAT_REDUCTION_KERNELS = ("_copy_flat", "_select_positions", "_gather_winners")
 
+_BF16X6_ROOT = Path("accelerator/nvidia/bf16x6")
+_BF16X6_KERNELS = {
+    "engine": ("_pack_input", "_fold_dq_partials"),
+    "triton_backend": ("_attention_pass",),
+}
+
+
+def bf16x6_source_hashes(package_root):
+    root = package_root / _BF16X6_ROOT
+    return {
+        name: hashlib.sha256((root / f"{name}.py").read_bytes()).hexdigest()
+        for name in (*_BF16X6_KERNELS, "policy", "bf16_schedule")
+    }
+
+
 _COMPILE_BEFORE_ENQUEUE = frozenset(
     {
         "ascend",
@@ -461,14 +476,38 @@ class Hosts:
         source = (package_root / COMPAT_REDUCTIONS_SOURCE).resolve()
         if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
             raise RuntimeError("indexed reduction source changed after build")
-        reductions = importlib.import_module("torch_fl.compat.flaggems.reductions")
-        for name in _COMPAT_REDUCTION_KERNELS:
-            jit = getattr(reductions, name)
+        self._admit_source(
+            "torch_fl.compat.flaggems.reductions",
+            source,
+            expected,
+            _COMPAT_REDUCTION_KERNELS,
+        )
+
+    def admit_bf16x6(self):
+        import torch_fl
+
+        root = Path(torch_fl.__file__).resolve().parent
+        expected = self.manifest.get("bf16x6_sha256")
+        if not expected or bf16x6_source_hashes(root) != expected:
+            raise RuntimeError("BF16x6 source missing or changed since wheel build")
+        for module, kernels in _BF16X6_KERNELS.items():
+            source = (root / _BF16X6_ROOT / f"{module}.py").resolve()
+            self._admit_source(
+                f"torch_fl.accelerator.nvidia.bf16x6.{module}",
+                source,
+                expected[module],
+                kernels,
+            )
+
+    def _admit_source(self, module, source, expected, kernels):
+        implementation = importlib.import_module(module)
+        for name in kernels:
+            jit = getattr(implementation, name)
             if (
                 jit.fn.__name__ != name
                 or Path(inspect.getsourcefile(jit.fn)).resolve() != source
             ):
-                raise RuntimeError(f"unexpected indexed reduction kernel: {name}")
+                raise RuntimeError(f"unexpected kernel in {module}: {name}")
             record = {
                 "kernel": name,
                 "source": str(source),
