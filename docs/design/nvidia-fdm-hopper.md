@@ -8,21 +8,27 @@ the [BF16x6 FP32 D64 attention operators](nvidia-fdm-bf16x6.md).
 The registered FlagOS operators use Torch-FL's PrivateUse1 allocator, device
 guard, and current stream with no runtime dependency on Triton.
 
-- **Hopper CuTe path (SM 9.0)**: Selected automatically when the SM90a object is
-  built, the active GPU is SM 9.0, and `Sq == Sk` is divisible by 128.
-- **General HMMA path**: Handles unequal lengths, non-128-multiple tails, and
-  Ampere (SM 8.0) GPUs.
+- **Hopper CuTe path (SM 9.0)**: Selected automatically on SM 9.0 whenever the
+  SM90a object is built. Aligned `128`-multiple shapes run an unmasked fast path;
+  arbitrary rectangular or unaligned `(Sq, Sk)` shapes pack directly into
+  `128`-aligned BF16 packets with key/query tail masking and write directly to
+  unpadded outputs. Paired statistics (`save_stats=True`) and fused backward
+  require `Sq == Sk` divisible by 128.
+- **General HMMA path**: Handles Ampere (SM 8.0) GPUs and builds without
+  CUTLASS SM90 headers (`hmma_sm90.cu` provides a warp-specialized HMMA forward
+  path on SM 9.0 when CUTLASS is absent).
 
 | Path | Responsibility |
 |---|---|
 | `csrc/native_host/backends/nvidia/sdpa_fp32.cu` | Operator entry points, fail-fast validation, stream/device dispatch |
 | `csrc/native_host/backends/nvidia/bf16x6.cuh`, `sdpa_bf16x6.cuh` | General HMMA 6-product math, tail handling, split backward |
-| `csrc/native_host/backends/nvidia/bf16x6/hmma_sm90.cu` | Hopper HMMA producer and consumer for general shapes |
+| `csrc/native_host/backends/nvidia/bf16x6/hmma_sm90.cu` | Hopper HMMA producer and consumer for builds without CUTLASS |
 | `csrc/native_host/backends/nvidia/bf16x6/dispatch.h` | Cached SM 9.0 check, reduction policy, temporary workspace |
-| `csrc/native_host/backends/nvidia/bf16x6/sm90.h`, `sm90.cu` | Fused `PackInputs` (+ `delta`), TMA maps, `FoldQuery` |
-| `csrc/native_host/backends/nvidia/bf16x6/bf16_wgmma.cuh` | Packed 3-limb layout, TMA descriptors, WGMMA fragments |
-| `csrc/native_host/backends/nvidia/bf16x6/sm90_kernel.cuh` | Warp-specialized TMA pipeline, online softmax, fused backward |
-| `torch_fl/accelerator/nvidia/bf16x6/` | Shared limb schedule (`bf16_schedule.py`), validation policy, Triton adapter |
+| `csrc/native_host/backends/nvidia/bf16x6/sm90.h`, `sm90.cu` | Fused rectangular `PackInputs` (+ `delta`), TMA maps, `FoldQuery` |
+| `csrc/native_host/backends/nvidia/bf16x6/bf16_wgmma.cuh`, `sm90_pipeline.cuh` | Packed 3-limb layout, TMA helpers, warp-group pipeline, WGMMA fragments |
+| `csrc/native_host/backends/nvidia/bf16x6/sm90_kernel.cuh` | Warp-specialized TMA pipeline, online softmax, split and fused backward |
+| `csrc/native_host/backends/nvidia/bf16x6/linear.{h,cc,cu}` | [Frozen BF16x6 linear](nvidia-bf16x6-linear.md) CuTe WGMMA operator |
+| `torch_fl/accelerator/nvidia/bf16x6/` | Shared limb schedule (`bf16_schedule.py`), validation policy, Triton adapters |
 
 ## Kernel Architecture and Memory
 
@@ -33,17 +39,20 @@ guard, and current stream with no runtime dependency on Triton.
 - **SM90a Mainloop**: One TMA producer warp group (24 regs/thread) feeds two
   compute warp groups (240 regs/thread, 64 rows each) through a 2-stage
   128-byte swizzled ring buffer. Forward separates K and V barriers to overlap
-  the next `QK` with the current `PV`. General Hopper shapes use a separate HMMA
-  forward object with a producer warp group and a consumer warp group.
+  the next `QK` with the current `PV`. Split `dQ` caches row statistics in
+  registers outside the key loop, and key-owned backward loads query statistics
+  with vectorized `float2` reads.
 - **Fused Backward (`deterministic=True/False`)**: Reduces 7 logical matmuls to
-  5 per block. `deterministic=True` combines the two warp groups via vectorized
-  shared-memory loads and folds key-block partials in ascending order.
-  `deterministic=False` issues asynchronous TMA `cp.reduce.async.bulk` overlapped
-  with the next tile's WGMMAs.
-- **Workspace**: Packing 3 (forward) or 4 (backward) operands requires
-  `6 * operands * B * H * S * 64` bytes (336 MiB for backward at `[14, 16, 1024, 64]`).
-  Ordered fused backward adds `(S / 128) * head_batch * S * 64 * 4` bytes
-  (448 MiB for 224 heads, or 112 MiB with `head_batch=56`).
+  5 per block using a bank-conflict-free shared-memory transpose for `dS`.
+  `deterministic=True` combines the two warp groups via vectorized shared-memory
+  loads and folds key-block partials in ascending order. `deterministic=False`
+  issues asynchronous TMA `cp.reduce.async.bulk` overlapped with the next tile's
+  WGMMAs.
+- **Workspace**: Packing operands requires
+  `6 * B * H * (n_q * padded_Sq + 2 * padded_Sk) * 64` bytes (`n_q = 1` forward,
+  `2` backward; 336 MiB for backward at `[14, 16, 1024, 64]`). Ordered fused
+  backward adds `(S / 128) * head_batch * S * 64 * 4` bytes (448 MiB for 224
+  heads, or 112 MiB with `head_batch=56`).
 
 ## CMake Build Options
 
@@ -71,7 +80,7 @@ NVIDIA H100 80 GB HBM3, 12 layers, FP32 inputs of shape
 
 ### Reference timing
 
-Historical wall times include packing, forward with natural-log LSE, and
+Reference wall times include packing, forward with natural-log LSE, and
 split backward with repacking. Timing varies with GPU load and compiler.
 
 | Implementation | Wall Time (ms) | Speedup vs True FP32 |

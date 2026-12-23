@@ -3,22 +3,8 @@
 
 #pragma once
 
-#include <atomic>
-#include <cuda.h>
-#include <cutlass/arch/barrier.h>
+#include "sm90_pipeline.cuh"
 
-#include <cute/arch/copy_sm90_tma.hpp>
-
-#include "bf16_wgmma.cuh"
-#include "device_config.h"
-#include "sm90.h"
-
-#ifndef BF16X6_STAGES
-#define BF16X6_STAGES 2
-#endif
-#ifndef BF16X6_COMPACT
-#define BF16X6_COMPACT 1
-#endif
 #ifndef BF16X6_DEFER_DP
 #define BF16X6_DEFER_DP 1
 #endif
@@ -39,57 +25,18 @@
 #endif
 
 namespace flagos::nvidia::bf16x6::sm90 {
-using Barrier = cutlass::arch::ClusterTransactionBarrier;
-constexpr int Groups = kGroups;
-constexpr int Stages = BF16X6_STAGES;
-constexpr int PRODUCER_REGS = BF16X6_COMPACT ? 24 : 40;
-constexpr int CONSUMER_REGS = BF16X6_COMPACT ? 240 : 232;
 constexpr bool DEFER_DP = BF16X6_DEFER_DP != 0;
-constexpr bool DONATE = true;
 constexpr bool REGISTER_A = BF16X6_REGISTER_A != 0;
 constexpr bool OVERLAP = BF16X6_OVERLAP != 0;
 constexpr bool CONDITIONAL = BF16X6_CONDITIONAL != 0;
 constexpr bool FTZ = BF16X6_FTZ != 0;
 constexpr bool PERSISTENT = BF16X6_PERSISTENT != 0;
-constexpr int Workers = Threads * Groups;
-constexpr int Block = Workers + (DONATE ? Threads : 32);
-
 struct Args {
   CUtensorMap q, k, v, dout;
   float *out, *dv, *maximum, *inverse, *delta;
   float* partial;
-  int device, n, first, heads;
+  int device, sq, sk, padded_sq, padded_sk, first, heads;
   float scale;
-};
-
-__device__ inline void sync_group(int group) {
-  asm volatile("barrier.sync %0, 128;" ::"r"(group + 1) : "memory");
-}
-
-struct Pipe {
-  uint64_t ready[Stages], free[Stages];
-
-  __device__ void init() {
-    for (int i = 0; i < Stages; ++i) {
-      Barrier::init(&ready[i], 1);
-      Barrier::init(&free[i], Groups);
-    }
-  }
-
-  __device__ uint64_t& acquire(int i, int packets) {
-    int slot = i % Stages;
-    // A slot can be refilled only after every consumer released its previous phase.
-    if (i >= Stages) Barrier::wait(&free[slot], (i / Stages - 1) & 1);
-    Barrier::arrive_and_expect_tx(&ready[slot], packets * sizeof(Packet));
-    return ready[slot];
-  }
-
-  __device__ void wait(int i) { Barrier::wait(&ready[i % Stages], (i / Stages) & 1); }
-
-  __device__ void release(int i, int group) {
-    sync_group(group);
-    if (threadIdx.x % Threads == 0) Barrier::arrive(&free[i % Stages]);
-  }
 };
 
 struct alignas(1024) Ring {
@@ -99,20 +46,14 @@ struct alignas(1024) Ring {
   Pipe left_pipe, right_pipe;
 };
 
-__device__ inline void load(const CUtensorMap& map, Packet& dst, int tile, uint64_t& flag) {
-#pragma unroll
-  for (int i = 0; i < 128 / SWIZZLE_BYTES; ++i)
-    cute::SM90_TMA_LOAD_2D::copy(&map, &flag, 0, &dst.data[i], i * SWIZZLE_BYTES / 2, tile * D * Planes);
-}
-
 template <Pass P>
-__device__ void produce(Ring& ring, const Args& args, int base, int count, int block) {
+__device__ void produce(Ring& ring, const Args& args, int owned_base, int stream_base, int count, int block) {
   constexpr bool kv = P >= Pass::KEY_VALUE;
   constexpr bool fwd = P == Pass::FORWARD;
   Barrier::arrive_and_expect_tx(&ring.stationary_ready, sizeof(Packet) * Groups * (fwd ? 1 : 2));
 #pragma unroll
   for (int i = 0; i < Groups; ++i) {
-    int t = base + block * Groups + i;
+    int t = owned_base + block * Groups + i;
     load(kv ? args.k : args.q, ring.stationary[i], t, ring.stationary_ready);
     if constexpr (!fwd) load(kv ? args.v : args.dout, ring.stationary_aux[i], t, ring.stationary_ready);
   }
@@ -120,21 +61,51 @@ __device__ void produce(Ring& ring, const Args& args, int base, int count, int b
     int slot = i % Stages;
     constexpr bool separate = fwd && OVERLAP;
     auto& ready = ring.left_pipe.acquire(i, separate ? 1 : 2);
-    load(kv ? args.q : args.k, ring.left[slot], base + i, ready);
-    load(kv ? args.dout : args.v, ring.right[slot], base + i,
+    load(kv ? args.q : args.k, ring.left[slot], stream_base + i, ready);
+    load(kv ? args.dout : args.v, ring.right[slot], stream_base + i,
          separate ? ring.right_pipe.acquire(i, 1) : ready);
   }
 }
 
-__device__ inline int row(int i) {
-  return (threadIdx.x % Threads) / 32 * 16 + threadIdx.x % 32 / 4 + (i % 2) * 8;
-}
-__device__ inline int col(int i) { return (i / 2) * 8 + (threadIdx.x % 4) * 2; }
-__device__ inline void store(float* ptr, const Fragment& src, float factor) {
+template <bool Masked>
+__device__ inline void store(float* head_ptr, int row_base, int valid_rows, const Fragment& src,
+                             float factor) {
 #pragma unroll
   for (int i = 0; i < Values / 2; ++i) {
-    auto dst = reinterpret_cast<float2*>(ptr + row(i) * D + col(i));
+    const int r = row_base + row(i);
+    if constexpr (Masked) {
+      if (r >= valid_rows) continue;
+    }
+    auto dst = reinterpret_cast<float2*>(head_ptr + static_cast<int64_t>(r) * D + col(i));
     *dst = make_float2(src.x[2 * i] * factor, src.x[2 * i + 1] * factor);
+  }
+}
+
+__device__ inline void store(float* ptr, const Fragment& src, float factor) {
+  store<false>(ptr, 0, D, src, factor);
+}
+
+template <bool Masked>
+__device__ __forceinline__ float2 load_pair(const float* base, int col_idx, int limit) {
+  if constexpr (!Masked) {
+    return *reinterpret_cast<const float2*>(base + col_idx);
+  } else {
+    return make_float2(col_idx < limit ? base[col_idx] : 0.f,
+                       col_idx + 1 < limit ? base[col_idx + 1] : 0.f);
+  }
+}
+
+template <bool Masked>
+__device__ __forceinline__ void scale_scores(Fragment& scores, float scale, int tile, int valid_cols) {
+#pragma unroll
+  for (int j = 0; j < Values; ++j) {
+    const float v = scores.x[j] * scale;
+    if constexpr (Masked) {
+      const int c = tile * D + col(j / 2) + (j & 1);
+      scores.x[j] = c < valid_cols ? v : -INFINITY;
+    } else {
+      scores.x[j] = v;
+    }
   }
 }
 
@@ -148,7 +119,6 @@ __device__ inline float forward_exp(float x) {
 struct OnlineSoftmax {
   float maximum[2] = {-INFINITY, -INFINITY};
   float sum[2] = {};
-
   float factor[2];
 
   __device__ void update(Fragment& scores, Fragment& acc) {
@@ -182,18 +152,22 @@ struct OnlineSoftmax {
     }
   }
 
-  __device__ void normalize(Fragment& acc, const Args& args, int offset) {
+  template <bool Masked>
+  __device__ void normalize(Fragment& acc, const Args& args, int64_t head_stat_base, int row_base) {
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
       float inv = 1.f / sum[r];
       if (threadIdx.x % 4 == 0) {
-        const int idx = offset + row(r);
-        // A single saved plane is the public natural-log LSE contract.
-        if (args.inverse) {
-          args.maximum[idx] = maximum[r];
-          args.inverse[idx] = inv;
-        } else {
-          args.maximum[idx] = maximum[r] + logf(sum[r]);
+        const int r_local = row_base + row(r);
+        if (!Masked || r_local < args.sq) {
+          const int64_t idx = head_stat_base + r_local;
+          // A single saved plane is the public natural-log LSE contract.
+          if (args.inverse) {
+            args.maximum[idx] = maximum[r];
+            args.inverse[idx] = inv;
+          } else {
+            args.maximum[idx] = maximum[r] + logf(sum[r]);
+          }
         }
       }
 #pragma unroll
@@ -205,7 +179,7 @@ struct OnlineSoftmax {
   }
 };
 
-template <class A>
+template <bool Masked, class A>
 __device__ void overlap(Ring& ring, const Args& args, const A& a, int count, int group, OnlineSoftmax& online,
                         Fragment& acc) {
   Fragment scores{};
@@ -213,8 +187,7 @@ __device__ void overlap(Ring& ring, const Args& args, const A& a, int count, int
   submit<true>(a, ring.left[0], scores);
   finish(scores);
   ring.left_pipe.release(0, group);
-#pragma unroll
-  for (auto& v : scores.x) v *= args.scale;
+  scale_scores<Masked>(scores, args.scale, 0, args.sk);
   online.update(scores, acc);
   for (int i = 0; i < count - 1; ++i) {
     Limbs probs(scores);
@@ -226,8 +199,7 @@ __device__ void overlap(Ring& ring, const Args& args, const A& a, int count, int
     // QK is complete. Release K while the current PV still owns V.
     finish<1>(next);
     ring.left_pipe.release(i + 1, group);
-#pragma unroll
-    for (auto& v : next.x) v *= args.scale;
+    scale_scores<Masked>(next, args.scale, i + 1, args.sk);
     online.update(next, acc);
     finish(pv);
     ring.right_pipe.release(i, group);
@@ -240,12 +212,14 @@ __device__ void overlap(Ring& ring, const Args& args, const A& a, int count, int
   accumulate_product(scores, ring.right[(count - 1) % Stages], acc);
 }
 
-__device__ inline int transposed_index(int r, int c) { return r * D + (c ^ r); }
+// Conflict-free bijection on [0, 64) x [0, 64) for both transposed write and WGMMA read.
+__device__ inline int transposed_index(int r, int c) {
+  return r * D + (c ^ (r & 1) ^ ((r & 6) << 2));
+}
 
 template <Pass P>
 __device__ __forceinline__ void reduce_dq_tile(Ring& ring, const Args& args, const Fragment& ds, int group,
                                                int block, int head, int tile) {
-  // XOR the column with the row to spread transposed dS accesses across banks.
   auto* scratch = reinterpret_cast<float*>(&ring + 1);
   float* shared = scratch + group * Elements;
   if constexpr (P == Pass::BULK) {
@@ -264,13 +238,13 @@ __device__ __forceinline__ void reduce_dq_tile(Ring& ring, const Args& args, con
   submit<false>(Limbs(t), ring.stationary[group], dq);
   finish(dq);
   sync_group(group);
-  int stride = args.n * D;
+  const int64_t stride = static_cast<int64_t>(args.sq) * D;
   if constexpr (P == Pass::BULK) {
     store(shared, dq, args.scale);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     sync_group(group);
     if (threadIdx.x % Threads == 0) {
-      float* dst = args.partial + (args.first + head) * stride + tile * Elements;
+      float* dst = args.partial + static_cast<int64_t>(args.first + head) * stride + tile * Elements;
       asm volatile(
           "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], %2;"
           "cp.async.bulk.commit_group;" ::"l"(dst),
@@ -293,30 +267,47 @@ __device__ __forceinline__ void reduce_dq_tile(Ring& ring, const Args& args, con
       asm volatile("barrier.sync 3, 256;" ::: "memory");
     }
     if (group == 0)
-      store(args.partial + (block * args.heads + head) * stride + tile * Elements, dq, args.scale);
+      store(args.partial + static_cast<int64_t>(block * args.heads + head) * stride + tile * Elements, dq,
+            args.scale);
   }
 }
 
-// Key-owned tiles hold transposed scores, so query statistics follow columns.
-template <bool KeyOwned>
-__device__ __forceinline__ int query_row(int base, int tile, int offset, int j) {
-  return KeyOwned ? (base + tile) * D + col(j / 2) + j % 2 : offset + row(j / 2);
-}
-
-template <Pass P>
-__device__ __forceinline__ void consume(Ring& ring, const Args& args, int base, int count, int block,
-                                        int head) {
+template <Pass P, bool Masked>
+__device__ __forceinline__ void consume(Ring& ring, const Args& args, int count, int block, int head) {
   constexpr bool kv = P >= Pass::KEY_VALUE;
   constexpr bool fwd = P == Pass::FORWARD;
-  int group = threadIdx.x / Threads;
-  int offset = (base + block * Groups + group) * D;
+  const int group = threadIdx.x / Threads;
+  const int abs_head = args.first + head;
+  const int valid_rows = kv ? args.sk : args.sq;
+  const int valid_cols = kv ? args.sq : args.sk;
+  const int row_base = (block * Groups + group) * D;
+  const int64_t query_stat_base = static_cast<int64_t>(abs_head) * args.sq;
   Barrier::wait(&ring.stationary_ready, 0);
   using Stationary = std::conditional_t<REGISTER_A, Limbs, const Packet&>;
   Stationary a(ring.stationary[group]);
   Fragment acc{}, dv{};
   OnlineSoftmax online;
+
+  float q_max[2], q_inv[2], q_delta[2];
+  if constexpr (P == Pass::QUERY) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int r_local = row_base + row(r);
+      if (!Masked || r_local < args.sq) {
+        const int64_t idx = query_stat_base + r_local;
+        q_max[r] = args.maximum[idx];
+        q_inv[r] = args.inverse ? args.inverse[idx] : 1.f;
+        q_delta[r] = args.delta[idx];
+      } else {
+        q_max[r] = 0.f;
+        q_inv[r] = 0.f;
+        q_delta[r] = 0.f;
+      }
+    }
+  }
+
   if constexpr (fwd && OVERLAP)
-    overlap(ring, args, a, count, group, online, acc);
+    overlap<Masked>(ring, args, a, count, group, online, acc);
   else
     for (int i = 0; i < count; ++i) {
       int slot = i % Stages;
@@ -330,17 +321,35 @@ __device__ __forceinline__ void consume(Ring& ring, const Args& args, int base, 
         finish<1>(s);
       } else
         finish(s);
-#pragma unroll
-      for (auto& v : s.x) v *= args.scale;
+      scale_scores<Masked>(s, args.scale, i, valid_cols);
       if constexpr (fwd) {
         online.update(s, acc);
         accumulate_product(s, y, acc);
       } else {
+        if constexpr (!kv) {
 #pragma unroll
-        for (int j = 0; j < Values; ++j) {
-          int idx = query_row<kv>(base, i, offset, j);
-          const float probability = exp2f((s.x[j] - args.maximum[idx]) * log2e);
-          s.x[j] = args.inverse ? probability * args.inverse[idx] : probability;
+          for (int j = 0; j < Values; ++j) {
+            const int r = (j / 2) & 1;
+            const float prob = exp2f((s.x[j] - q_max[r]) * log2e);
+            s.x[j] = args.inverse ? prob * q_inv[r] : prob;
+          }
+        } else {
+          const float* max_tile = args.maximum + query_stat_base;
+          const float* inv_tile = args.inverse ? args.inverse + query_stat_base : nullptr;
+#pragma unroll
+          for (int p = 0; p < Values / 4; ++p) {
+            const int c = i * D + p * 8 + (threadIdx.x % 4) * 2;
+            const float2 m = load_pair<Masked>(max_tile, c, args.sq);
+            const float2 inv = inv_tile ? load_pair<Masked>(inv_tile, c, args.sq) : make_float2(1.f, 1.f);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              const int j0 = 4 * p + 2 * r;
+              const float p0 = exp2f((s.x[j0] - m.x) * log2e);
+              const float p1 = exp2f((s.x[j0 + 1] - m.y) * log2e);
+              s.x[j0] = inv_tile ? p0 * inv.x : p0;
+              s.x[j0 + 1] = inv_tile ? p1 * inv.y : p1;
+            }
+          }
         }
         if constexpr (!(kv && DEFER_DP)) finish(dp);
         if constexpr (kv) accumulate_product(s, y, dv);
@@ -349,10 +358,22 @@ __device__ __forceinline__ void consume(Ring& ring, const Args& args, int base, 
           submit<true>(ring.stationary_aux[group], y, dp);
           finish(dp);
         }
+        if constexpr (!kv) {
 #pragma unroll
-        for (int j = 0; j < Values; ++j) {
-          int idx = query_row<kv>(base, i, offset, j);
-          s.x[j] *= dp.x[j] - args.delta[idx];
+          for (int j = 0; j < Values; ++j) s.x[j] *= dp.x[j] - q_delta[(j / 2) & 1];
+        } else {
+          const float* delta_tile = args.delta + query_stat_base;
+#pragma unroll
+          for (int p = 0; p < Values / 4; ++p) {
+            const int c = i * D + p * 8 + (threadIdx.x % 4) * 2;
+            const float2 d = load_pair<Masked>(delta_tile, c, args.sq);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              const int j0 = 4 * p + 2 * r;
+              s.x[j0] *= dp.x[j0] - d.x;
+              s.x[j0 + 1] *= dp.x[j0 + 1] - d.y;
+            }
+          }
         }
         accumulate_product(s, x, acc);
       }
@@ -364,15 +385,19 @@ __device__ __forceinline__ void consume(Ring& ring, const Args& args, int base, 
     if (threadIdx.x % Threads == 0) asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
     sync_group(group);
   }
-  if constexpr (fwd) online.normalize(acc, args, offset);
-  store(args.out + offset * D, acc, fwd ? 1.f : args.scale);
-  if constexpr (kv) store(args.dv + offset * D, dv, 1.f);
+  if constexpr (fwd) online.normalize<Masked>(acc, args, query_stat_base, row_base);
+  const int64_t head_out_offset = static_cast<int64_t>(abs_head) * valid_rows * D;
+  store<Masked>(args.out + head_out_offset, row_base, valid_rows, acc, fwd ? 1.f : args.scale);
+  if constexpr (kv) store<Masked>(args.dv + head_out_offset, row_base, valid_rows, dv, 1.f);
 }
 
-template <Pass P, bool Producer>
+template <Pass P, bool Masked, bool Producer>
 __device__ __forceinline__ void jobs(Ring& ring, const Args& args) {
+  constexpr bool kv = P >= Pass::KEY_VALUE;
   constexpr bool separate = P == Pass::FORWARD && OVERLAP;
-  int count = args.n / D;
+  const int owned_tiles = (kv ? args.padded_sk : args.padded_sq) / D;
+  const int stream_tiles = (kv ? args.padded_sq : args.padded_sk) / D;
+  const int blocks_per_head = owned_tiles / Groups;
 
   if constexpr (DONATE) {
     if constexpr (Producer)
@@ -380,10 +405,11 @@ __device__ __forceinline__ void jobs(Ring& ring, const Args& args) {
     else
       asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(CONSUMER_REGS));
   }
-  for (int job = blockIdx.x; !PERSISTENT || job < args.heads * (count / Groups); job += gridDim.x) {
-    int block = PERSISTENT ? job % (count / Groups) : blockIdx.x;
-    int head = PERSISTENT ? job / (count / Groups) : blockIdx.y;
-    int base = (args.first + head) * count;
+  for (int job = blockIdx.x; !PERSISTENT || job < args.heads * blocks_per_head; job += gridDim.x) {
+    int block = PERSISTENT ? job % blocks_per_head : blockIdx.x;
+    int head = PERSISTENT ? job / blocks_per_head : blockIdx.y;
+    int owned_base = (args.first + head) * owned_tiles;
+    int stream_base = (args.first + head) * stream_tiles;
     if (threadIdx.x == Workers) {
       Barrier::init(&ring.stationary_ready, 1);
       ring.left_pipe.init();
@@ -394,58 +420,40 @@ __device__ __forceinline__ void jobs(Ring& ring, const Args& args) {
     asm volatile("barrier.sync 4, %0;" ::"n"(Block) : "memory");
 
     if constexpr (Producer) {
-      if (threadIdx.x == Workers) produce<P>(ring, args, base, count, block);
+      if (threadIdx.x == Workers) produce<P>(ring, args, owned_base, stream_base, stream_tiles, block);
     } else
-      consume<P>(ring, args, base, count, block, head);
+      consume<P, Masked>(ring, args, stream_tiles, block, head);
     if constexpr (!PERSISTENT) break;
     asm volatile("barrier.sync 4, %0;" ::"n"(Block) : "memory");
   }
 }
 
-template <Pass P>
+template <Pass P, bool Masked>
 __global__ void __launch_bounds__(Block, 1) attention(const __grid_constant__ Args args) {
   extern __shared__ __align__(1024) unsigned char storage[];
   Ring& ring = *reinterpret_cast<Ring*>(storage);
 
   if (threadIdx.x >= Workers)
-    jobs<P, true>(ring, args);
+    jobs<P, Masked, true>(ring, args);
   else
-    jobs<P, false>(ring, args);
+    jobs<P, Masked, false>(ring, args);
 }
 
-inline int GetMultiProcessorCount(int device, int& sms) {
-  static std::array<std::atomic<int>, kDeviceSlots> cached{};
-  sms = cached[device].load(std::memory_order_relaxed);
-  if (sms > 0) return cudaSuccess;
-  if (auto err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device)) return err;
-  cached[device].store(sms, std::memory_order_relaxed);
-  return cudaSuccess;
-}
-
-template <Pass P>
+template <Pass P, bool Masked>
 static int run(Args& args, int heads, cudaStream_t stream) {
   constexpr size_t bytes =
       sizeof(Ring) + ((P == Pass::ORDERED || P == Pass::BULK) ? Groups * Elements * sizeof(float) : 0);
-  if (auto err = ConfigureSharedMemory<attention<P>, bytes>(args.device)) return err;
-  int blocks = args.n / (Groups * D) * heads;
+  if (auto err = ConfigureSharedMemory<attention<P, Masked>, bytes>(args.device)) return err;
+  const int owned = (P >= Pass::KEY_VALUE) ? args.padded_sk : args.padded_sq;
+  int blocks = owned / (Groups * D) * heads;
   if constexpr (PERSISTENT) {
     int sms = 0;
     if (auto err = GetMultiProcessorCount(args.device, sms)) return err;
     blocks = min(blocks, sms);
   }
-  dim3 grid = PERSISTENT ? dim3(blocks) : dim3(args.n / (Groups * D), heads);
-  attention<P><<<grid, Block, bytes, stream>>>(args);
+  dim3 grid = PERSISTENT ? dim3(blocks) : dim3(owned / (Groups * D), heads);
+  attention<P, Masked><<<grid, Block, bytes, stream>>>(args);
   return cudaGetLastError();
 }
 
-inline int encode(CUtensorMap& map, void* data, int total, int n) {
-  cuuint64_t dims[] = {D, cuuint64_t(total) * n * Planes}, strides[] = {D * 2};
-  cuuint32_t box[] = {SWIZZLE_BYTES / 2, D * Planes}, steps[] = {1, 1};
-  auto status =
-      cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, data, dims, strides, box, steps,
-                             CU_TENSOR_MAP_INTERLEAVE_NONE,
-                             SWIZZLE_BYTES == 128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B,
-                             CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  return -static_cast<int>(status);
-}
-}
+}  // namespace flagos::nvidia::bf16x6::sm90

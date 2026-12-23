@@ -21,7 +21,8 @@ dq, dk, dv = ops.flash_attn_bf16x6_d64_bwd(grad, q, k, v, out, lse, scale)
 ```
 
 These operators are independent of `flash_attn_tf32_d64_{fwd,bwd}` and are not
-affected by `FLAGOS_FDM_ALLOW_TF32`. Keep saved states with the matching operator and precision mode.
+affected by `FLAGOS_FDM_ALLOW_TF32`. Keep saved states with the matching
+operator and precision mode.
 
 ## API contract
 

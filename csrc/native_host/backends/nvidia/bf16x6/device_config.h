@@ -29,4 +29,14 @@ cudaError_t ConfigureSharedMemory(int device) {
   return status;
 }
 
+inline cudaError_t GetMultiProcessorCount(int device, int& sms) {
+  static std::array<std::atomic<int>, kDeviceSlots> cached{};
+  if (static_cast<size_t>(device) >= kDeviceSlots) return cudaErrorInvalidDevice;
+  sms = cached[device].load(std::memory_order_relaxed);
+  if (sms > 0) return cudaSuccess;
+  const auto status = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  if (status == cudaSuccess) cached[device].store(sms, std::memory_order_relaxed);
+  return status;
+}
+
 }  // namespace flagos::nvidia

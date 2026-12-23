@@ -9,47 +9,74 @@ namespace {
 static_assert(kRowsPerBlock == D * Groups);
 static_assert(kPacketBytesPerElement == Planes * sizeof(__nv_bfloat16));
 constexpr int kPackThreads = 256;
-constexpr int kVectorWidth = sizeof(float4) / sizeof(float);
-
-struct PackedPair {
-  Pair lo, hi;
-};
 
 template <bool Backward>
-__global__ void PackInputs(Problem problem, const float* dout, float* delta) {
-  const float* sources[] = {problem.q, problem.k, problem.v, dout};
-  const int operand = blockIdx.y;
-  const int index = blockIdx.x * kPackThreads + threadIdx.x;
-  constexpr int vectors = Elements / kVectorWidth;
-  const int tiles = problem.heads * (problem.length / D);
-  const int tile = operand * tiles + index / vectors;
-  auto* dst = static_cast<PackedPair*>(problem.packets) + tile * Planes * vectors + index % vectors;
-  float4 value = reinterpret_cast<const float4*>(sources[operand])[index];
+__global__ void PackInputs(Problem problem, int padded_sq, int padded_sk, const float* dout, float* delta) {
+  const int q_tiles_per_head = padded_sq / D;
+  const int k_tiles_per_head = padded_sk / D;
+  const int64_t q_tiles = static_cast<int64_t>(problem.heads) * q_tiles_per_head;
+  const int64_t k_tiles = static_cast<int64_t>(problem.heads) * k_tiles_per_head;
+
+  const int64_t index = static_cast<int64_t>(blockIdx.x) * kPackThreads + threadIdx.x;
+  const int64_t global_tile = index / kTileVectors;
+  const int vec_in_tile = static_cast<int>(index % kTileVectors);
+
+  const float* src = nullptr;
+  int64_t local_tile = 0;
+  int valid_len = 0;
+  int tiles_per_head = 0;
+  bool is_dout = false;
+  if (global_tile < q_tiles) {
+    src = problem.q;
+    local_tile = global_tile;
+    valid_len = problem.sq;
+    tiles_per_head = q_tiles_per_head;
+  } else if (global_tile < q_tiles + k_tiles) {
+    src = problem.k;
+    local_tile = global_tile - q_tiles;
+    valid_len = problem.sk;
+    tiles_per_head = k_tiles_per_head;
+  } else if (global_tile < q_tiles + 2 * k_tiles) {
+    src = problem.v;
+    local_tile = global_tile - q_tiles - k_tiles;
+    valid_len = problem.sk;
+    tiles_per_head = k_tiles_per_head;
+  } else {
+    src = dout;
+    local_tile = global_tile - q_tiles - 2 * k_tiles;
+    valid_len = problem.sq;
+    tiles_per_head = q_tiles_per_head;
+    is_dout = true;
+  }
+
+  const int64_t head = local_tile / tiles_per_head;
+  const int tile_in_head = static_cast<int>(local_tile % tiles_per_head);
+  const int row_in_tile = vec_in_tile / kRowVectors;
+  const int col_vec = vec_in_tile % kRowVectors;
+  const int row_in_head = tile_in_head * D + row_in_tile;
+  const bool valid = row_in_head < valid_len;
+  const int64_t src_vec = (head * valid_len + row_in_head) * kRowVectors + col_vec;
+
+  float4 value = valid ? reinterpret_cast<const float4*>(src)[src_vec] : float4{};
   if constexpr (Backward) {
-    if (operand == 3) {
-      // Sixteen lanes own one D64 row. Reuse the dO vector before splitting it.
-      const float4 out = reinterpret_cast<const float4*>(problem.output)[index];
-      float dot = (out.x * value.x + out.y * value.y) + (out.z * value.z + out.w * value.w);
-      constexpr int lanes = D / kVectorWidth;
+    if (is_dout) {
+      // Sixteen lanes own one D64 row. Keep warp-wide shuffle convergent across tail rows.
+      const float4 out = valid ? reinterpret_cast<const float4*>(problem.output)[src_vec] : float4{};
+      // Preserve the delta rounding order independently of packet-store scheduling.
+      float dot = __fmaf_rn(out.x, value.x, out.y * value.y) +
+                  __fmaf_rn(out.z, value.z, out.w * value.w);
 #pragma unroll
-      for (int step = lanes / 2; step; step /= 2) dot += __shfl_xor_sync(0xffffffff, dot, step, lanes);
-      if (threadIdx.x % lanes == 0) delta[index / lanes] = dot;
+      for (int step = kRowVectors / 2; step; step /= 2)
+        dot += __shfl_xor_sync(0xffffffff, dot, step, kRowVectors);
+      if (valid && (threadIdx.x % kRowVectors == 0)) delta[head * valid_len + row_in_head] = dot;
     }
   }
-#pragma unroll
-  for (int j = 0; j < Planes; ++j) {
-    PackedPair part{__float22bfloat162_rn({value.x, value.y}), __float22bfloat162_rn({value.z, value.w})};
-    dst[j * vectors] = part;
-    float2 lo = __bfloat1622float2(part.lo), hi = __bfloat1622float2(part.hi);
-    value.x -= lo.x;
-    value.y -= lo.y;
-    value.z -= hi.x;
-    value.w -= hi.y;
-  }
+
+  PackVector(problem.packets, global_tile, vec_in_tile, value);
 }
 
-__global__ void FoldQuery(const float4* partials, float4* dq, int stride, int splits) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void FoldQuery(const float4* partials, float4* dq, int64_t stride, int splits) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   float4 sum = partials[idx];
   for (int i = 1; i < splits; ++i) {
     float4 value = partials[i * stride + idx];
@@ -64,26 +91,43 @@ __global__ void FoldQuery(const float4* partials, float4* dq, int stride, int sp
 template <bool Backward>
 int Prepare(const Problem& problem, Args& args, cudaStream_t stream, const float* dout = nullptr,
             float* delta = nullptr) {
-  constexpr int inputs = Backward ? 4 : 3;
-  const int rows = problem.heads * problem.length;
-  const int vectors = rows * (D / kVectorWidth);
-  PackInputs<Backward>
-      <<<dim3(vectors / kPackThreads, inputs), kPackThreads, 0, stream>>>(problem, dout, delta);
+  const int padded_sq = static_cast<int>(AlignLength(problem.sq));
+  const int padded_sk = static_cast<int>(AlignLength(problem.sk));
+  const int64_t q_tiles = static_cast<int64_t>(problem.heads) * (padded_sq / D);
+  const int64_t k_tiles = static_cast<int64_t>(problem.heads) * (padded_sk / D);
+  const int64_t total_tiles = (Backward ? 2 : 1) * q_tiles + 2 * k_tiles;
+  const auto blocks = static_cast<unsigned int>(total_tiles * (kTileVectors / kPackThreads));
+  PackInputs<Backward><<<blocks, kPackThreads, 0, stream>>>(problem, padded_sq, padded_sk, dout, delta);
   if (auto err = cudaGetLastError()) return err;
+
   args.device = problem.device;
-  args.n = problem.length;
+  args.sq = problem.sq;
+  args.sk = problem.sk;
+  args.padded_sq = padded_sq;
+  args.padded_sk = padded_sk;
   args.heads = problem.heads;
   args.scale = problem.scale;
   args.maximum = problem.row_stats;
-  args.inverse = problem.paired_stats ? problem.row_stats + rows : nullptr;
+  args.inverse = problem.paired_stats ? problem.row_stats + static_cast<int64_t>(problem.heads) * problem.sq
+                                      : nullptr;
   args.delta = delta;
-  CUtensorMap* maps[] = {&args.q, &args.k, &args.v, &args.dout};
-  const size_t bytes = size_t(rows) * D * kPacketBytesPerElement;
-  for (int i = 0; i < inputs; ++i) {
-    auto packet = static_cast<char*>(problem.packets) + i * bytes;
-    if (auto status = encode(*maps[i], packet, problem.heads, problem.length)) return status;
+
+  auto* base = static_cast<char*>(problem.packets);
+  const size_t q_bytes = static_cast<size_t>(q_tiles) * Elements * kPacketBytesPerElement;
+  const size_t k_bytes = static_cast<size_t>(k_tiles) * Elements * kPacketBytesPerElement;
+  if (auto status = encode(args.q, base, problem.heads, padded_sq)) return status;
+  if (auto status = encode(args.k, base + q_bytes, problem.heads, padded_sk)) return status;
+  if (auto status = encode(args.v, base + q_bytes + k_bytes, problem.heads, padded_sk)) return status;
+  if constexpr (Backward) {
+    if (auto status = encode(args.dout, base + q_bytes + 2 * k_bytes, problem.heads, padded_sq))
+      return status;
   }
   return cudaSuccess;
+}
+
+template <Pass P>
+int Dispatch(Args& args, int heads, bool masked, cudaStream_t stream) {
+  return masked ? run<P, true>(args, heads, stream) : run<P, false>(args, heads, stream);
 }
 }  // namespace
 
@@ -91,7 +135,8 @@ int Forward(const Problem& problem, cudaStream_t stream) {
   Args args{};
   if (auto status = Prepare<false>(problem, args, stream)) return status;
   args.out = problem.output;
-  return run<Pass::FORWARD>(args, problem.heads, stream);
+  const bool masked = args.sq != args.padded_sq || args.sk != args.padded_sk;
+  return Dispatch<Pass::FORWARD>(args, problem.heads, masked, stream);
 }
 
 int Backward(const Problem& problem, const Gradients& grad, cudaStream_t stream) {
@@ -99,29 +144,30 @@ int Backward(const Problem& problem, const Gradients& grad, cudaStream_t stream)
   if (auto status = Prepare<true>(problem, args, stream, grad.dout, grad.delta)) return status;
   args.dv = grad.dv;
   args.out = grad.dk;
+  const bool masked = args.sq != args.padded_sq || args.sk != args.padded_sk;
   if (grad.reduction == Reduction::Split) {
     args.out = grad.dq;
-    if (auto status = run<Pass::QUERY>(args, problem.heads, stream)) return status;
+    if (auto status = Dispatch<Pass::QUERY>(args, problem.heads, masked, stream)) return status;
     args.out = grad.dk;
-    return run<Pass::KEY_VALUE>(args, problem.heads, stream);
+    return Dispatch<Pass::KEY_VALUE>(args, problem.heads, masked, stream);
   }
   if (grad.reduction == Reduction::Bulk) {
     args.partial = grad.dq;
-    const size_t bytes = size_t(problem.heads) * problem.length * D * sizeof(float);
+    const size_t bytes = static_cast<size_t>(problem.heads) * problem.sq * D * sizeof(float);
     if (auto status = cudaMemsetAsync(grad.dq, 0, bytes, stream)) return status;
-    return run<Pass::BULK>(args, problem.heads, stream);
+    return run<Pass::BULK, false>(args, problem.heads, stream);
   }
   args.partial = grad.partials;
-  const int vectors_per_head = problem.length * (D / kVectorWidth);
+  const int64_t vectors_per_head = static_cast<int64_t>(problem.sq) * kRowVectors;
   for (int first = 0; first < problem.heads; first += grad.head_batch) {
     args.first = first;
     args.heads = min(grad.head_batch, problem.heads - first);
-    if (auto status = run<Pass::ORDERED>(args, args.heads, stream)) return status;
+    if (auto status = run<Pass::ORDERED, false>(args, args.heads, stream)) return status;
     // The final head batch can be shorter. Its partials are densely packed.
-    const int stride = args.heads * vectors_per_head;
+    const int64_t stride = args.heads * vectors_per_head;
     auto* dst = reinterpret_cast<float4*>(grad.dq) + first * vectors_per_head;
-    FoldQuery<<<stride / kPackThreads, kPackThreads, 0, stream>>>(
-        reinterpret_cast<const float4*>(grad.partials), dst, stride, problem.length / kRowsPerBlock);
+    FoldQuery<<<static_cast<unsigned int>(stride / kPackThreads), kPackThreads, 0, stream>>>(
+        reinterpret_cast<const float4*>(grad.partials), dst, stride, problem.sq / kRowsPerBlock);
     if (auto status = cudaGetLastError()) return status;
   }
   return cudaSuccess;

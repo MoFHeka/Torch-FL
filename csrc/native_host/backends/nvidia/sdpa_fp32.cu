@@ -1743,7 +1743,7 @@ std::tuple<at::Tensor, at::Tensor> FlashAttentionFwd(
   bool use_sm90 = false;
   if constexpr (UseBf16x6) {
     use_sm90 = bf16x6::UseSm90(query, Sk);
-    TORCH_CHECK(use_sm90 || !save_stats,
+    TORCH_CHECK((use_sm90 && bf16x6::IsAlignedSelfAttention(Sq, Sk)) || !save_stats,
                 "Paired row statistics require SM90a and complete self-attention tiles");
   }
   auto q = query.contiguous();
@@ -1822,7 +1822,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> FlashAttentionBwd(
   bool use_sm90 = false;
   if constexpr (UseBf16x6) {
     use_sm90 = bf16x6::UseSm90(query, Sk);
-    TORCH_CHECK(use_sm90 || (lse.dim() == 3 && !deterministic.has_value() && !head_batch.has_value()),
+    TORCH_CHECK((use_sm90 && bf16x6::IsAlignedSelfAttention(Sq, Sk)) ||
+                    (lse.dim() == 3 && !deterministic.has_value() && !head_batch.has_value()),
                 "Paired statistics and fused backward require SM90a and complete self-attention tiles");
     if (use_sm90) plan = bf16x6::PlanBackward(query, deterministic, head_batch);
   }

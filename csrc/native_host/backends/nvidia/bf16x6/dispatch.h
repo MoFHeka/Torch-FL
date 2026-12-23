@@ -30,12 +30,17 @@ inline bool IsSm90Device(int device) {
   return hopper[device];
 }
 
+inline bool IsAlignedSelfAttention(int64_t sq, int64_t sk) {
+  return sq == sk && sk % sm90::kRowsPerBlock == 0;
+}
+
 inline bool UseSm90(const at::Tensor& q, int64_t keys) {
 #ifdef FLAGOS_HAVE_BF16X6_SM90
-  if (q.size(2) != keys || keys % sm90::kRowsPerBlock != 0 || !IsSm90Device(q.device().index()))
-    return false;
-  TORCH_CHECK(q.numel() <= std::numeric_limits<int>::max() / 3,
-              "BF16x6 input exceeds packed indexing limits");
+  if (!IsSm90Device(q.device().index())) return false;
+  const int64_t heads = q.size(0) * q.size(1);
+  const int64_t max_padded = std::max(sm90::AlignLength(q.size(2)), sm90::AlignLength(keys));
+  const int64_t limit = std::numeric_limits<int>::max() / (3 * q.size(3) * heads);
+  TORCH_CHECK(max_padded <= limit, "BF16x6 input exceeds packed indexing limits");
   return true;
 #else
   return false;
@@ -79,8 +84,12 @@ struct PackedAttention {
   sm90::Problem problem;
 
   PackedAttention(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& output,
-                  const at::Tensor& stats, double scale, int operands) {
-    storage = at::empty({operands, q.numel(), sm90::kPacketBytesPerElement}, q.options().dtype(at::kByte));
+                  const at::Tensor& stats, double scale, bool backward) {
+    const int64_t heads = q.size(0) * q.size(1);
+    const int64_t padded_q = sm90::AlignLength(q.size(2));
+    const int64_t padded_k = sm90::AlignLength(k.size(2));
+    const int64_t elements = heads * ((backward ? 2 : 1) * padded_q + 2 * padded_k) * q.size(3);
+    storage = at::empty({elements, sm90::kPacketBytesPerElement}, q.options().dtype(at::kByte));
     problem = {q.const_data_ptr<float>(),
                k.const_data_ptr<float>(),
                v.const_data_ptr<float>(),
@@ -88,8 +97,9 @@ struct PackedAttention {
                stats.mutable_data_ptr<float>(),
                storage.mutable_data_ptr(),
                q.device().index(),
-               static_cast<int>(q.size(0) * q.size(1)),
+               static_cast<int>(heads),
                static_cast<int>(q.size(2)),
+               static_cast<int>(k.size(2)),
                static_cast<float>(scale),
                stats.dim() == 4};
   }
@@ -98,7 +108,7 @@ struct PackedAttention {
 inline void ForwardSm90(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
                         const at::Tensor& output, const at::Tensor& stats, double scale,
                         cudaStream_t stream) {
-  PackedAttention input(q, k, v, output, stats, scale, 3);
+  PackedAttention input(q, k, v, output, stats, scale, false);
   CheckLaunch(sm90::Forward(input.problem, stream));
 }
 
@@ -106,7 +116,7 @@ inline void BackwardSm90(const at::Tensor& q, const at::Tensor& k, const at::Ten
                          const at::Tensor& output, const at::Tensor& stats, const at::Tensor& dout,
                          at::Tensor& dq, at::Tensor& dk, at::Tensor& dv, at::Tensor& delta, double scale,
                          const BackwardPlan& plan, cudaStream_t stream) {
-  PackedAttention input(q, k, v, output, stats, scale, 4);
+  PackedAttention input(q, k, v, output, stats, scale, true);
   at::Tensor partials;
   if (plan.reduction == sm90::Reduction::Ordered)
     partials = at::empty({plan.splits, plan.stride}, q.options());

@@ -5,11 +5,17 @@
 
 #include <cuda_runtime_api.h>
 
+#include <cstdint>
+
 namespace flagos::nvidia::bf16x6::sm90 {
 
 inline constexpr int kGroups = 2;
 inline constexpr int kRowsPerBlock = 64 * kGroups;
 inline constexpr int kPacketBytesPerElement = 3 * sizeof(unsigned short);
+
+inline constexpr int64_t AlignLength(int64_t length) {
+  return (length + kRowsPerBlock - 1) / kRowsPerBlock * kRowsPerBlock;
+}
 
 enum class Reduction { Split, Ordered, Bulk };
 
@@ -17,7 +23,7 @@ struct Problem {
   const float *q, *k, *v;
   float *output, *row_stats;
   void* packets;
-  int device, heads, length;
+  int device, heads, sq, sk;
   float scale;
   bool paired_stats;
 };

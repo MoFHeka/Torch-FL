@@ -24,7 +24,16 @@ def _attention(name, tensors, scale):
 
 @pytest.mark.anyplatform
 @pytest.mark.parametrize(
-    "sq,sk,gain", [(1, 1, 1), (65, 79, 1), (32, 48, 16), (128, 128, 1), (384, 384, 1)]
+    "sq,sk,gain",
+    [
+        (1, 1, 1),
+        (1, 2, 1),
+        (65, 79, 1),
+        (167, 65, 1),
+        (32, 48, 16),
+        (128, 128, 1),
+        (384, 384, 1),
+    ],
 )
 def test_fdm_bf16x6(monkeypatch, sq, sk, gain):
     if not hasattr(torch.ops.flagos, "flash_attn_tf32_d64_fwd"):
@@ -148,7 +157,14 @@ def test_fdm_bf16x6_saved_state():
 
 @pytest.mark.anyplatform
 @pytest.mark.parametrize(
-    "sq,sk,paired", [(65, 167, False), (128, 128, False), (384, 384, True)]
+    "sq,sk,paired",
+    [
+        (1, 2, False),
+        (65, 167, False),
+        (167, 65, False),
+        (128, 128, False),
+        (384, 384, True),
+    ],
 )
 def test_fdm_bf16x6_triton_interop(sq, sk, paired):
     if not hasattr(torch.ops.flagos, "flash_attn_bf16x6_d64_fwd"):

@@ -36,6 +36,11 @@ struct alignas(1024) Packet {
   Pair data[128 / SWIZZLE_BYTES][Planes][Elements * SWIZZLE_BYTES / 256];
 };
 
+__device__ inline int row(int i) {
+  return (threadIdx.x % Threads) / 32 * 16 + threadIdx.x % 32 / 4 + (i % 2) * 8;
+}
+__device__ inline int col(int i) { return (i / 2) * 8 + (threadIdx.x % 4) * 2; }
+
 struct Fragment {
   float x[Values];
 
@@ -50,6 +55,14 @@ struct Fragment {
   }
 };
 
+__device__ inline Pair extract_limb(float2& value) {
+  const Pair part = __float22bfloat162_rn(value);
+  const float2 rounded = __bfloat1622float2(part);
+  value.x -= rounded.x;
+  value.y -= rounded.y;
+  return part;
+}
+
 struct Limbs {
   __device__ static Word pack(Pair p) {
     return __bfloat16_as_ushort(p.x) | (Word(__bfloat16_as_ushort(p.y)) << 16);
@@ -62,11 +75,7 @@ struct Limbs {
       float2 v = make_float2(a.x[i * 2], a.x[i * 2 + 1]);
 #pragma unroll
       for (int j = 0; j < Planes; ++j) {
-        auto b = __float22bfloat162_rn(v);
-        data[j][i] = pack(b);
-        auto r = __bfloat1622float2(b);
-        v.x -= r.x;
-        v.y -= r.y;
+        data[j][i] = pack(extract_limb(v));
       }
     }
   }

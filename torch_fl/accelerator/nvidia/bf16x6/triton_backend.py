@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from .engine import TorchEngine
+from .triton_dot import VERSION, _dot, _split
 from .policy import (
     HEAD,
     LOG2E,
@@ -31,7 +32,6 @@ def _load_rows(X, rows, D: tl.constexpr):
     return (tl.load(X + idx), tl.load(X + idx + D * D), tl.load(X + idx + 2 * D * D))
 
 
-VERSION = tuple(map(int, triton.__version__.split(".")[:2]))
 if VERSION == (3, 2):
     from triton.tools.experimental_descriptor import create_2d_tma_descriptor
 
@@ -70,41 +70,6 @@ def _load_streamed(X, offset, D: tl.constexpr, TMA: tl.constexpr):
 
 
 @triton.jit
-def _split(x):
-    hi = x.to(tl.bfloat16)
-    rem = x - hi.to(tl.float32)
-    mid = rem.to(tl.bfloat16)
-    return (hi, mid, (rem - mid.to(tl.float32)).to(tl.bfloat16))
-
-
-@triton.jit
-def _limb(h, m, low, index: tl.constexpr):
-    if index == 0:
-        return h
-    elif index == 1:
-        return m
-    else:
-        return low
-
-
-@triton.jit
-def _dot(ah, am, al, bh, bm, bl, PAIRS: tl.constexpr, TRANSPOSE: tl.constexpr):
-    partial = tl.full(
-        (ah.shape[0], bh.shape[0] if TRANSPOSE else bh.shape[1]), 0, tl.float32
-    )
-    # Stop at the sentinel above the last pair encoded by policy.encode_schedule.
-    for i in tl.static_range(6):
-        if (PAIRS >> (4 * i)) > 1:
-            x = _limb(ah, am, al, (PAIRS >> (4 * i)) & 3)
-            y = _limb(bh, bm, bl, (PAIRS >> (4 * i + 2)) & 3)
-            if TRANSPOSE:
-                partial = tl.dot(x, tl.trans(y), partial)
-            else:
-                partial = tl.dot(x, y, partial)
-    return partial
-
-
-@triton.jit
 def _forward_exp(x, FTZ: tl.constexpr):
     if FTZ:
         return tl.inline_asm_elementwise(
@@ -117,6 +82,27 @@ def _forward_exp(x, FTZ: tl.constexpr):
         )
     else:
         return tl.exp2(x)
+
+
+@triton.jit
+def _mask_scores(
+    s, tile, VALID_KEYS: tl.constexpr, STREAM: tl.constexpr, D: tl.constexpr
+):
+    if VALID_KEYS < STREAM:
+        return tl.where(tile + tl.arange(0, D)[None, :] < VALID_KEYS, s, -float("inf"))
+    return s
+
+
+@triton.jit
+def _softmax_step(
+    s, m, z, LOG: tl.constexpr, FTZ: tl.constexpr, CONDITIONAL: tl.constexpr
+):
+    new_m = tl.maximum(m, tl.max(s, 1))
+    if CONDITIONAL:
+        new_m = tl.where((m - new_m) * LOG >= -1.0, m, new_m)
+    alpha = _forward_exp((m - new_m) * LOG, FTZ)
+    p = _forward_exp((s - new_m[:, None]) * LOG, FTZ)
+    return p, new_m, z * alpha + tl.sum(p, 1), alpha
 
 
 @triton.jit
@@ -177,64 +163,75 @@ def _attention_pass(
                 delta = tl.load(Delta + rows)[:, None]
             else:
                 dv = tl.zeros((M, D), tl.float32)
-        if OVERLAP:
+        if MODE == FORWARD and OVERLAP:
             kh, km, kl = _load_streamed(X, base, D, TMA)
-            score = _dot(ah, am, al, kh, km, kl, PAIRS, True) * SCALE_FACTOR
-        for tile in range(0, STREAM, D):
-            cols = base + tile + tl.arange(0, D)
-            if OVERLAP:
-                s = score
-                if tile + D < STREAM:
-                    kh, km, kl = _load_streamed(X, base + tile + D, D, TMA)
-                    score = _dot(ah, am, al, kh, km, kl, PAIRS, True) * SCALE_FACTOR
-            else:
+            s = _dot(ah, am, al, kh, km, kl, PAIRS, True) * SCALE_FACTOR
+            s = _mask_scores(s, 0, VALID_KEYS, STREAM, D)
+            p, m, z, _ = _softmax_step(s, m, z, LOG, FTZ, CONDITIONAL)
+            ph, pm, pl = _split(p)
+            for tile in range(0, STREAM - D, D):
+                kh, km, kl = _load_streamed(X, base + tile + D, D, TMA)
+                yh, ym, yl = _load_streamed(Y, base + tile, D, TMA)
+                s = _dot(ah, am, al, kh, km, kl, PAIRS, True) * SCALE_FACTOR
+                pv = _dot(ph, pm, pl, yh, ym, yl, PAIRS, False)
+                s = _mask_scores(s, tile + D, VALID_KEYS, STREAM, D)
+                p, m, z, alpha = _softmax_step(s, m, z, LOG, FTZ, CONDITIONAL)
+                ph, pm, pl = _split(p)
+                acc = (acc + pv) * alpha[:, None]
+            yh, ym, yl = _load_streamed(Y, base + STREAM - D, D, TMA)
+            acc = acc + _dot(ph, pm, pl, yh, ym, yl, PAIRS, False)
+        else:
+            for tile in range(0, STREAM, D):
+                cols = base + tile + tl.arange(0, D)
                 xh, xm, xl = _load_streamed(X, base + tile, D, TMA)
                 s = _dot(ah, am, al, xh, xm, xl, PAIRS, True) * SCALE_FACTOR
-            # Only query-owned passes reduce over the padded key axis.
-            if MODE < KEY_VALUE and VALID_KEYS < STREAM:
-                s = tl.where(
-                    tile + tl.arange(0, D)[None, :] < VALID_KEYS, s, -float("inf")
-                )
-            yh, ym, yl = _load_streamed(Y, base + tile, D, TMA)
-            if MODE == FORWARD:
-                new_m = tl.maximum(m, tl.max(s, 1))
-                if CONDITIONAL:
-                    new_m = tl.where((m - new_m) * LOG >= -1.0, m, new_m)
-                alpha = _forward_exp((m - new_m) * LOG, FTZ)
-                p = _forward_exp((s - new_m[:, None]) * LOG, FTZ)
-                z = z * alpha + tl.sum(p, 1)
-                ph, pm, pl = _split(p)
-                acc = acc * alpha[:, None] + _dot(ph, pm, pl, yh, ym, yl, PAIRS, False)
-                m = new_m
-            else:
-                if MODE >= KEY_VALUE:
-                    maximum = tl.load(Max + cols)[None, :]
-                    if HAS_INV:
-                        inv = tl.load(Inv + cols)[None, :]
-                    delta = tl.load(Delta + cols)[None, :]
-                p = tl.exp2((s - maximum) * LOG)
-                if HAS_INV:
-                    p = p * inv
-                if MODE >= KEY_VALUE:
+                # Only query-owned passes reduce over the padded key axis.
+                if MODE < KEY_VALUE:
+                    s = _mask_scores(s, tile, VALID_KEYS, STREAM, D)
+                yh, ym, yl = _load_streamed(Y, base + tile, D, TMA)
+                if MODE == FORWARD:
+                    p, m, z, alpha = _softmax_step(s, m, z, LOG, FTZ, CONDITIONAL)
                     ph, pm, pl = _split(p)
-                    dv += _dot(ph, pm, pl, yh, ym, yl, PAIRS, False)
-                ds = p * (_dot(bh, bm, bl, yh, ym, yl, PAIRS, True) - delta)
-                ph, pm, pl = _split(ds)
-                acc += _dot(ph, pm, pl, xh, xm, xl, PAIRS, False)
-                if MODE >= ORDERED:
-                    dh, dm, dl = _split(tl.trans(ds))
-                    dq = _dot(dh, dm, dl, ah, am, al, PAIRS, False)
-                    if MODE == BULK:
-                        Partial.atomic_add([base + tile, 0], dq * SCALE_FACTOR)
-                    else:
-                        offset = ((block.to(tl.int64) * size + head) * N + tile) * D
-                        tl.store(
-                            Partial
-                            + offset
-                            + tl.arange(0, D)[:, None] * D
-                            + tl.arange(0, D)[None, :],
-                            dq * SCALE_FACTOR,
+                    acc = acc * alpha[:, None] + _dot(
+                        ph, pm, pl, yh, ym, yl, PAIRS, False
+                    )
+                else:
+                    if MODE >= KEY_VALUE:
+                        maximum = tl.load(Max + cols)[None, :]
+                        if HAS_INV:
+                            inv = tl.load(Inv + cols)[None, :]
+                        delta = tl.load(Delta + cols)[None, :]
+                    p = tl.exp2((s - maximum) * LOG)
+                    if HAS_INV:
+                        p = p * inv
+                    if MODE >= KEY_VALUE:
+                        ph, pm, pl = _split(p)
+                        dv += _dot(ph, pm, pl, yh, ym, yl, PAIRS, False)
+                    ds = p * (_dot(bh, bm, bl, yh, ym, yl, PAIRS, True) - delta)
+                    ph, pm, pl = _split(ds)
+                    acc += _dot(ph, pm, pl, xh, xm, xl, PAIRS, False)
+                    if MODE >= ORDERED:
+                        dq = _dot(
+                            tl.trans(ph),
+                            tl.trans(pm),
+                            tl.trans(pl),
+                            ah,
+                            am,
+                            al,
+                            PAIRS,
+                            False,
                         )
+                        if MODE == BULK:
+                            Partial.atomic_add([base + tile, 0], dq * SCALE_FACTOR)
+                        else:
+                            offset = ((block.to(tl.int64) * size + head) * N + tile) * D
+                            tl.store(
+                                Partial
+                                + offset
+                                + tl.arange(0, D)[:, None] * D
+                                + tl.arange(0, D)[None, :],
+                                dq * SCALE_FACTOR,
+                            )
         dst = rows[:, None] * D + tl.arange(0, D)[None, :]
         if MODE == FORWARD:
             reciprocal = 1.0 / z
