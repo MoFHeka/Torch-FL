@@ -59,6 +59,10 @@ def device_sms(device):
     return props.multi_processor_count
 
 
+def require_sm90(device):
+    device_sms(device)
+
+
 def validate_attention_inputs(query, key, value, scale):
     import torch
 

@@ -25,6 +25,7 @@ _BF16X6_ROOT = Path("accelerator/nvidia/bf16x6")
 _BF16X6_KERNELS = {
     "engine": ("_pack_input", "_fold_dq_partials"),
     "triton_backend": ("_attention_pass",),
+    "triton_linear": ("_linear",),
 }
 
 
@@ -32,7 +33,7 @@ def bf16x6_source_hashes(package_root):
     root = package_root / _BF16X6_ROOT
     return {
         name: hashlib.sha256((root / f"{name}.py").read_bytes()).hexdigest()
-        for name in (*_BF16X6_KERNELS, "policy", "bf16_schedule")
+        for name in (*_BF16X6_KERNELS, "policy", "bf16_schedule", "triton_dot")
     }
 
 

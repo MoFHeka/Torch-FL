@@ -228,7 +228,14 @@ def test_bf16x6_sources_are_wheel_owned(tmp_path, monkeypatch):
     monkeypatch.setattr(loader, "_admitted_kernels", {})
     root = tmp_path / "accelerator/nvidia/bf16x6"
     root.mkdir(parents=True)
-    for name in ("engine", "policy", "bf16_schedule", "triton_backend"):
+    for name in (
+        "engine",
+        "policy",
+        "bf16_schedule",
+        "triton_backend",
+        "triton_linear",
+        "triton_dot",
+    ):
         (root / f"{name}.py").touch()
     hosts = loader.Hosts.__new__(loader.Hosts)
     hosts.manifest = {"bf16x6_sha256": loader.bf16x6_source_hashes(tmp_path)}
@@ -239,6 +246,7 @@ def test_bf16x6_sources_are_wheel_owned(tmp_path, monkeypatch):
         "_pack_input",
         "_fold_dq_partials",
         "_attention_pass",
+        "_linear",
     }
     for module, source, digest, _ in calls:
         assert source == root / (module.split(".")[-1] + ".py")
@@ -246,7 +254,7 @@ def test_bf16x6_sources_are_wheel_owned(tmp_path, monkeypatch):
     (root / "bf16_schedule.py").write_text("HEAD = 32")
     with pytest.raises(RuntimeError, match="changed"):
         hosts.admit_bf16x6()
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def _mock_flaggems_runtime(monkeypatch, kernel_interface):
